@@ -10,7 +10,6 @@ begins. Early validation prevents runtime surprises from missing files or
 incompatible data.
 
 Functions:
-    require_valid_supervision_bundle: Mandatory supervision gate before model/checkpoint work.
     validate_data_paths: Verify required data files exist and are accessible.
     validate_parquet_schema: Check parquet file has expected columns.
     validate_tokenization_cache: Verify tokenization cache compatibility.
@@ -25,11 +24,6 @@ from typing import List, Optional, Set
 
 import polars as pl
 
-from naics_embedder.supervision.artifacts import (
-    ValidatedSupervisionBundle,
-    load_validated_bundle,
-    sha256_file,
-)
 from naics_embedder.utils.config import Config, TokenizationConfig
 
 logger = logging.getLogger(__name__)
@@ -118,14 +112,12 @@ class ValidationResult:
 # Data Path Validation
 # -------------------------------------------------------------------------------------------------
 
-DESCRIPTIONS_HINT = '  Run: uv run naics-embedder data all'
-
 def validate_data_paths(cfg: Config) -> ValidationResult:
     '''
     Verify that required data files exist and are accessible.
 
-    Only the descriptions input is checked here: structural facts and training pairs come from
-    the supervision bundle, which :func:`require_valid_supervision_bundle` validates.
+    Checks for the existence of description, distance, relation, and triplet
+    parquet files required for training.
 
     Args:
         cfg: Configuration containing data paths.
@@ -141,9 +133,37 @@ def validate_data_paths(cfg: Config) -> ValidationResult:
     '''
     result = ValidationResult.success()
 
-    path = Path(cfg.data_loader.streaming.descriptions_parquet)
-    if not path.exists():
-        result.add_error(f'Descriptions file not found: {path}\n{DESCRIPTIONS_HINT}')
+    required_files = {
+        'descriptions': cfg.data_loader.streaming.descriptions_parquet,
+        'distances': cfg.data_loader.streaming.distances_parquet,
+        'distance_matrix': cfg.data_loader.streaming.distance_matrix_parquet,
+        'relations': cfg.data_loader.streaming.relations_parquet,
+    }
+
+    for name, path_str in required_files.items():
+        path = Path(path_str)
+        if not path.exists():
+            result.add_error(
+                f'{name.capitalize()} file not found: {path_str}\n  Run: uv run naics-embedder data all'
+            )
+
+    # Check triplets directory
+    triplets_path = Path(cfg.data_loader.streaming.triplets_parquet)
+    if triplets_path.is_dir():
+        # Triplet generation organizes files under anchor= directories, so we glob
+        # recursively to detect nested parquet data shards instead of only checking
+        # the top-level directory.
+        parquet_files = list(triplets_path.glob('**/*.parquet'))
+        if not parquet_files:
+            result.add_error(
+                f'Triplets directory is empty: {triplets_path}\n'
+                f'  Run: uv run naics-embedder data triplets'
+            )
+    elif not triplets_path.exists():
+        result.add_error(
+            f'Triplets path not found: {triplets_path}\n  Run: uv run naics-embedder data triplets'
+        )
+
     return result
 
 # -------------------------------------------------------------------------------------------------
@@ -211,6 +231,22 @@ def validate_descriptions_schema(cfg: Config) -> ValidationResult:
         cfg.data_loader.streaming.descriptions_parquet,
         {'index', 'code', 'level', 'title', 'description'},
         'descriptions parquet',
+    )
+
+def validate_distances_schema(cfg: Config) -> ValidationResult:
+    '''
+    Validate the distances parquet has required columns.
+
+    Args:
+        cfg: Configuration with data paths.
+
+    Returns:
+        ValidationResult for distances schema.
+    '''
+    return validate_parquet_schema(
+        cfg.data_loader.streaming.distances_parquet,
+        {'idx_i', 'idx_j', 'distance'},
+        'distances parquet',
     )
 
 # -------------------------------------------------------------------------------------------------
@@ -330,6 +366,10 @@ def validate_training_config(cfg: Config) -> ValidationResult:
     if desc_path.exists():
         result.merge(validate_descriptions_schema(cfg))
 
+    dist_path = Path(cfg.data_loader.streaming.distances_parquet)
+    if dist_path.exists():
+        result.merge(validate_distances_schema(cfg))
+
     # Validate tokenization cache
     result.merge(validate_tokenization_cache(cfg))
 
@@ -375,56 +415,3 @@ def require_valid_config(cfg: Config) -> None:
             ],
             details='\n'.join(result.errors),
         )
-
-# -------------------------------------------------------------------------------------------------
-# Stage-3 Supervision Gate
-# -------------------------------------------------------------------------------------------------
-
-def require_valid_supervision_bundle(cfg: Config) -> ValidatedSupervisionBundle:
-    '''
-    Mandatory supervision gate, run before any DataModule, checkpoint, or model work.
-
-    Unlike the advisory checks above, this gate cannot be skipped: training, export and reads
-    fail closed unless ``supervision.manifest_path`` names a bundle that passes every contract,
-    integrity, and relational check and was generated from the configured descriptions. There
-    is no mode without a bundle (roadmap D2).
-
-    Args:
-        cfg: Training configuration.
-
-    Returns:
-        The validated bundle.
-
-    Raises:
-        ValidationError: If the manifest path is unset or the descriptions input differs from the
-            one the bundle was generated from.
-        FileNotFoundError: If the manifest does not exist.
-        ValueError: If the bundle violates its contract.
-    '''
-    if not cfg.supervision.manifest_path:
-        raise ValidationError(
-            'Repaired Stage-3 training requires supervision.manifest_path',
-            remediation=[
-                'Run: uv run naics-embedder data supervision',
-                'Set config.supervision.manifest_path in conf/local.yaml to the printed '
-                'immutable manifest path',
-            ],
-        )
-    bundle = load_validated_bundle(
-        cfg.supervision.manifest_path,
-        expected_contract=cfg.supervision.contract_version,
-    )
-    descriptions_hash = sha256_file(Path(cfg.data_loader.streaming.descriptions_parquet))
-    if descriptions_hash != bundle.manifest.description_fingerprint:
-        raise ValidationError(
-            'Descriptions input does not match the supervision bundle',
-            remediation=[
-                'Point data_loader.streaming.descriptions_parquet at the bundle input, or',
-                'Regenerate the bundle: uv run naics-embedder data supervision',
-            ],
-            details=(
-                f'bundle {bundle.manifest.bundle_id}: expected '
-                f'{bundle.manifest.description_fingerprint}, found {descriptions_hash}'
-            ),
-        )
-    return bundle

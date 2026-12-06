@@ -3,6 +3,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+
 def level_radius_loss(
     embeddings: torch.Tensor,
     levels: torch.Tensor,
@@ -31,3 +32,4 @@ def level_radius_loss(
     if reduction == 'sum':
         return loss.sum()
     return loss.mean()
+

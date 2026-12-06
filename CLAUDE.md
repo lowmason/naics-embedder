@@ -2,439 +2,484 @@
 
 ## Project Overview
 
-NAICS Embedder serves three artifacts over the bundle's 2,125 NAICS 2022 codes. Each is judged
-only on evidence for its own use (user adjudication Q4, `specs/naics-artifact-redesign.md`, which
-redefines the artifacts of Q3's `specs/naics-representation-split.md`):
+**NAICS Hyperbolic Embedding System** is a sophisticated machine learning framework that produces
+hyperbolic embeddings for the North American Industry Classification System (NAICS). The system
+combines multi-channel text encoding, Mixture-of-Experts fusion, hyperbolic contrastive learning,
+and hyperbolic graph refinement to create geometry-aware embeddings aligned with the hierarchical
+NAICS taxonomy.
 
-- **Relatedness:** one embedding of how industries relate in practice, trained on the tree's
-  edges and on embedding-data's observed-relation families, and judged on families it never
-  trained on.
-- **Text→code:** retrieval of a ranked shortlist of six-digit codes for an owner's own
-  description of an establishment, judged on ITA employer-written descriptions.
-- **Economic:** low-dimensional coordinates for downstream models, judged on economic panels, the
-  first being national employment growth.
+**Key Technologies:**
 
-The NAICS tree is not an artifact. It is the codebook that all three use. The trained text model
-places classification codes and activity queries in one space. One LoRA-adapted text backbone,
-masked fusion and one projection feed a live radius/direction head. The text objective jointly
-learns task retrieval, code geometry and radial structure. An optional HGCN stage refines the
-parent–child graph with its own objective and curriculum.
-
-The redesign's stages are in `specs/naics-artifact-redesign-roadmap.md`, one chain per artifact
-(`specs/adr/0002-one-roadmap-with-a-chain-per-artifact.md`). Stages that read embedding-data
-tables are held until that repository's gates open. In `specs/naics-embedding-roadmap.md`, Stage 9
-is held, the graph stage (Stages 10–11) is parked and Stage 12 is one sealed opening per judged
-artifact. The economic artifact's first roadmap is complete
-(`specs/completed/naics-representation-split-roadmap.md`).
-
-The project uses Python 3.10+, uv, PyTorch/Lightning, Transformers/PEFT, Polars/PyArrow, Pydantic,
-Typer/Rich, pytest, Ruff/YAPF and MkDocs. `.python-version` pins the local locked environment to
-Python 3.12. The source tree has **136 Python files**; tests have **122 unit** files and two
-integration files. File counts exclude generated and ignored artifacts.
+- **Language:** Python 3.10+
+- **Package Manager:** `uv` (modern Python package manager)
+- **ML Frameworks:** PyTorch ≥2.4.0, PyTorch Lightning ≥2.4, Transformers ≥4.46, PyTorch Geometric ≥2.7
+- **Data:** Polars ≥1.9 (high-performance DataFrames), PyArrow ≥17.0
+- **Configuration:** Pydantic ≥2.12 (config models), Hydra-style YAML configs
+- **CLI:** Typer ≥0.12 with Rich ≥13.9 formatting
+- **Documentation:** MkDocs ≥1.6 with Material theme ≥9.7
+- **Development:** pytest ≥8.3, ruff ≥0.6, yapf ≥0.43
 
 ## Architecture Summary
 
-1. **Shared text encoding** (`text_model/fields.py`, `shared_encoder.py`): one LoRA backbone reads
-   marked title, description, examples, exclusions and queries. Blank code fields never enter it.
-2. **Fusion and projection** (`text_model/fusion.py`): masked mean by default, attention or MoE
-   as options, then one `Linear(384, d)` for d in {8, 16, 32}, default 16. MoE is an ablation.
-3. **Live radius and objective** (`text_model/hyperbolic.py`, `loss.py`, `naics_model.py`):
-   `r = R * tanh(norm(v) / R)` with default R = 8, and the projection's direction, form the
-   unit-curvature Lorentz point. Task, code-code and radial terms all retain radius gradients.
-   `model.geometry` (Req 12) can instead select a Euclidean or spherical head
-   (`text_model/heads.py`). These share the encoder and the task and code-code terms, decode by
-   their own distance and have no radial term. Hyperbolic is the default.
-4. **Graph refinement** (`graph_model/hgcn.py`): HGCN uses the graph, triplet/radial objectives
-   and its four-phase graph curriculum. Its curvature utilities remain separate from text.
-5. **Economic candidates** (`tree_model/`, `decision/candidates.py`): three deterministic builders,
-   none trained, each at d in {8, 16, 32}: the text-only table reduced by PCA, the classical
-   scaling of the tree metric D*, and the text-only vectors smoothed over each code's lineage.
-   `conf/data/economic_candidates.yaml` freezes the 18 candidates the economic decision reads,
-   these nine and nine trained Stage 7/8 arms. A candidate reads the codebook's text and tree only
-   (`specs/completed/economic-candidates.md`).
+The system consists of **four sequential stages**:
 
-The text model has no curvature parameter, DCL term, false-negative clustering, negative miner,
-router-guided sampler, text phase curriculum, distributed cache or in-sample validation loader.
-The HGCN stage retains its graph-specific samplers and curriculum.
+1. **Multi-Channel Text Encoding** (`text_model/encoder.py`)
+   - Independent LoRA-adapted transformer encoders for title, description, examples, exclusions
+   - Base model: sentence-transformers/all-MiniLM-L6-v2
+   - Produces 4 Euclidean embeddings per NAICS code
 
-`tools export-table` writes each code's bounded tangent coordinates at the origin, `e0` through
-`e{d-1}`, in Req 2's form; a flat arm writes v (Euclidean) or its direction (spherical), and
-the provenance names the geometry. Panel reads reconstruct Lorentz points on the CPU in float64,
-or read a flat arm's coordinates as they are.
-The selected text checkpoint is the earliest epoch with the highest outcome validation MRR.
+2. **Mixture-of-Experts Fusion** (`text_model/moe.py`)
+   - Top-2 gating with load-balancing loss
+   - Adaptively fuses the 4 channel embeddings into a single Euclidean embedding
+
+3. **Hyperbolic Contrastive Learning** (`text_model/naics_model.py`, `text_model/loss.py`)
+   - Projects embeddings into Lorentz-model hyperbolic space
+   - Uses Decoupled Contrastive Learning (DCL) with Lorentzian geodesic distances
+   - Includes false negative mitigation via configurable strategies
+   - Dynamic Structure-Aware Curriculum (SADC) adapts training difficulty
+
+4. **Hyperbolic Graph Convolutional Refinement** (`graph_model/hgcn.py`)
+   - Applies HGCN layers to enforce NAICS parent-child graph structure
+   - 4-phase metric-driven curriculum learning system
+   - Event-driven architecture with adaptive loss and specialized samplers
+   - Combines hyperbolic triplet loss with confidence-based margin adaptation
+
+**Final Output:** High-fidelity Lorentz-model hyperbolic embeddings suitable for hierarchical
+search, clustering, and downstream ML tasks.
 
 ## Directory Structure
 
-Paths below are relative to the repository; the tree shows the principal modules.
-
-```text
-src/naics_embedder/
-├── cli/commands/              # data, tools, training and remote CLI adapters
-├── remote/                    # verified code/input transport, exact launch and coherent pulls
-├── data/                      # preprocessing, redirections, bundle generation
-├── supervision/
-│   ├── activity.py            # canonical activity-phrase parser
-│   ├── queries.py             # eligible task queries and target/referring codes
-│   ├── code_targets.py        # dense tree targets and anchor/unary keep mask
-│   ├── artifacts.py           # immutable bundle loading and validation
-│   ├── checkpoints.py         # objective/encoder/preprocessing checkpoint contracts
-│   └── schema.py              # bundle schemas and roles
-├── text_model/
-│   ├── fields.py              # field markers
-│   ├── shared_encoder.py      # one backbone, fusion and projection
-│   ├── fusion.py              # masked mean, attention, MoE
-│   ├── hyperbolic.py           # live-radius head, stable polar distance, Lorentz ops
-│   ├── heads.py               # Euclidean and spherical heads, flat distances, build_head
-│   ├── loss.py                # task_loss, code_code_loss, radial_loss, LogitScale
-│   ├── naics_model.py         # two-stream training, cache and monitor orchestration
-│   ├── monitor.py             # CodeCache, LiveEncoder, OutcomeMonitor
-│   ├── epoch_summary.py       # durable epoch MRR and health values
-│   ├── checkpoint_runner.py   # all-seed preflight and selected-checkpoint export
-│   ├── radius_report.py       # radius and no-inert-terms verification
-│   ├── export.py              # tangent code-table export and provenance
-│   ├── arm_encoder.py         # checkpoint queries and exported code coordinates
-│   ├── moe.py                 # optional experts and load balancing
-│   ├── dataloader/            # two-stream steps, tokenization cache
-│   └── mixins/                # loss, logging and optimizer responsibilities
-├── panels/                    # outcome/regressor panels and selection-log guards;
-│                              # ita_split.py: the ITA panel's settings and salted split;
-│                              # ita_evidence.py: the pinned ITA run and its C1 check;
-│                              # ita.py: the ITA panel, its pair tables and sealed opening;
-│                              # ita_scoring.py: the ITA shortlist ranks and summaries;
-│                              # relatedness_split.py: the relatedness panel's settings and split;
-│                              # relatedness.py: the relatedness panel and its sealed opening;
-│                              # relatedness_scoring.py: tie-aware NDCG and AUC for relatedness;
-│                              # relatedness_arms.py: the tree and text-only arms' similarities
-├── decision/                  # paired resampling, margins, arm records and decisions;
-│                              # economic.py: the growth margin read and economic decision;
-│                              # candidates.py: the frozen candidate list;
-│                              # provenance.py: the text-and-tree-only rule;
-│                              # trained.py: a trained candidate's import;
-│                              # text_to_code.py: text→code's margin and decision on the ITA panel;
-│                              # ita_reads.py: Stage 4's reference reads on the ITA panel;
-│                              # ita_gap.py: the gap between Census phrases and owner text;
-│                              # relatedness.py: relatedness's margin, test and provenance rule
-├── tree_model/                # deterministic economic candidates: scaling, smoothing, builders
-├── graph_model/               # HGCN, graph data loading and four-phase curriculum
-├── losses/                    # level_radius.py: HGCN's per-level radial loss
-├── metrics/                   # structural and retrieval diagnostics
-├── tools/                     # config display, epoch-summary plotting and metrics API
-└── utils/                     # config, training, input-window and geometry utilities
-
-tests/
-├── unit/                      # 122 unit test files
-├── integration/               # test_reference_training.py, test_remote_workflow.py
-├── fixtures/                  # tiny models, bundles, panels and runs
-└── conftest.py
-
-conf/config.yaml               # reference text configuration
-conf/graph.yaml                # separate HGCN configuration
-conf/remote.yaml               # remote transport settings
-conf/local.example.yaml        # form of the gitignored conf/local.yaml: this machine's manifests
-conf/data/                     # frozen panel pins, roles, summaries and held-out groups
-docs/                          # guides and MkDocs API pages
-scripts/format_code.sh         # Ruff fixes/imports, then YAPF layout
-.claude/rules/                 # path-scoped rules: economic, text-to-code, relatedness, remote
-.claude/settings.json          # project Claude Code hooks: evidence guard, format check
-.claude/hooks/                 # the hook scripts (stdlib-only, Python 3.9)
+```bash
+naics-embedder/
+├── src/naics_embedder/       # Main source code (77 Python files)
+│   ├── cli/                  # CLI entry point and command groups
+│   │   ├── cli.py            # Top-level Typer app
+│   │   ├── commands/         # Command implementations
+│   │   │   ├── data.py       # Data preparation commands
+│   │   │   ├── tools.py      # Utility tools commands
+│   │   │   └── training.py   # Training command (661 lines)
+│   │   └── __init__.py
+│   ├── data/                 # Data preprocessing and generation
+│   │   ├── download_data.py  # Download and preprocess NAICS data
+│   │   ├── compute_relations.py   # Compute relationship measures
+│   │   ├── compute_distances.py   # Compute graph distance measures
+│   │   └── create_triplets.py     # Create contrastive training triplets
+│   ├── text_model/           # Stage 1-3: Text encoding and contrastive learning
+│   │   ├── encoder.py        # Multi-channel LoRA encoder
+│   │   ├── moe.py            # Mixture-of-Experts (with torch.compile)
+│   │   ├── hyperbolic.py     # Lorentz ops (with torch.compile)
+│   │   ├── naics_model.py    # PyTorch Lightning module (mixin-based) ⭐
+│   │   ├── mixins/           # ⭐ Functional mixins for NAICSContrastiveModel
+│   │   │   ├── distributed.py   # Global batch sampling for multi-GPU
+│   │   │   ├── loss.py          # Hierarchy, LambdaRank, radius losses
+│   │   │   ├── curriculum.py    # Hard negative mining, router sampling
+│   │   │   ├── logging.py       # Training/validation metric logging
+│   │   │   ├── validation.py    # Validation step and evaluation
+│   │   │   └── optimizer.py     # Optimizer and scheduler config
+│   │   ├── loss.py           # DCL loss, hierarchy loss, rank-order loss
+│   │   ├── curriculum.py     # Structure-Aware Dynamic Curriculum
+│   │   ├── hard_negative_mining.py    # Hard negative mining (with torch.compile)
+│   │   ├── hyperbolic_clustering.py   # False negative clustering
+│   │   ├── false_negative_strategies.py  # FN strategy configuration
+│   │   ├── evaluation.py     # Embedding evaluation metrics
+│   │   └── dataloader/       # Data loading subsystem
+│   │       ├── streaming_dataset.py   # Streaming Polars datasets
+│   │       ├── datamodule.py          # PyTorch Lightning DataModule
+│   │       └── tokenization_cache.py  # Disk-based tokenization cache
+│   ├── graph_model/          # Stage 4: HGCN refinement
+│   │   ├── hgcn.py           # Hyperbolic graph convolutional network
+│   │   ├── evaluation.py     # HGCN evaluation metrics
+│   │   ├── curriculum/       # ⭐ Advanced 4-phase curriculum system
+│   │   │   ├── controller.py        # CurriculumController, phase transitions
+│   │   │   ├── event_bus.py         # Event-driven architecture
+│   │   │   ├── adaptive_loss.py     # MACL adaptive loss computation
+│   │   │   ├── sampling.py          # Phase-specific sampling strategies
+│   │   │   ├── monitoring.py        # Training progress analysis & reports
+│   │   │   └── preprocess_curriculum.py  # Curriculum data preprocessing
+│   │   └── dataloader/       # Graph data loading
+│   │       ├── hgcn_streaming_dataset.py  # Graph streaming dataset
+│   │       └── hgcn_datamodule.py         # Graph data module
+│   ├── tools/                # Utility tools for config, metrics, visualization
+│   │   ├── config_tools.py
+│   │   ├── metrics_tools.py
+│   │   ├── _visualize_metrics.py      # Training visualization (executable)
+│   │   └── _investigate_hierarchy.py  # Hierarchy investigation
+│   └── utils/                # Backend utilities, config, console
+│       ├── backend.py        # Device selection, GPU memory detection
+│       ├── compile.py        # ⭐ torch.compile config and CompiledLorentzOps
+│       ├── config.py         # Pydantic config models (1,042 lines) ⭐
+│       ├── console.py        # Rich console logging, table formatting
+│       ├── hyperbolic.py     # LorentzManifold, CurvatureManager, ManifoldAdapter
+│       ├── training.py       # Hardware detection, checkpoint resolution
+│       ├── validation.py     # Data & config validation system
+│       ├── warnings.py       # Centralized warning management
+│       └── utilities.py      # General helper functions
+├── tests/                    # Comprehensive test suite (~9,093 lines)
+│   ├── conftest.py           # Pytest fixtures
+│   ├── unit/                 # 19 unit test files
+│   │   ├── test_config.py
+│   │   ├── test_curriculum.py
+│   │   ├── test_datamodule.py
+│   │   ├── test_encoder.py
+│   │   ├── test_evaluation.py
+│   │   ├── test_graph_curriculum.py       # Graph curriculum tests
+│   │   ├── test_graph_preprocessing.py
+│   │   ├── test_hard_negative_mining.py
+│   │   ├── test_hyperbolic.py
+│   │   ├── test_loss.py
+│   │   ├── test_moe.py
+│   │   ├── test_naics_model.py
+│   │   ├── test_streaming_dataset.py
+│   │   ├── test_tokenization_cache.py
+│   │   └── ...
+│   └── integration/          # Integration tests (placeholder)
+├── conf/                     # Configuration files
+│   ├── config.yaml           # Base training configuration
+│   ├── data/                 # Data generation configs
+│   │   ├── download.yaml
+│   │   ├── relations.yaml
+│   │   ├── distances.yaml
+│   │   └── triplets.yaml
+│   └── data_loader/          # Data loading configs
+│       └── tokenization.yaml
+├── docs/                     # MkDocs documentation
+│   ├── .nav.yml              # Navigation configuration
+│   ├── index.md
+│   ├── overview.md
+│   ├── quickstart.md
+│   ├── usage.md
+│   ├── text_training.md
+│   ├── hgcn_training.md
+│   ├── benchmarks.md
+│   └── api/                  # 27 API reference files (auto-generated)
+├── scripts/                  # Utility scripts
+│   ├── format_code.sh        # Run ruff and yapf formatting
+│   └── create_refactor_issues.sh
+├── outputs/                  # Training outputs and visualizations
+│   ├── visualizations/       # Comparative training visualizations
+│   ├── 01_text/, 02_text/, 03_text/, ...  # Experiment directories
+│   └── ...
+├── reports/                  # Generated analysis reports
+│   ├── SADC.md               # Structure-Aware Dynamic Curriculum analysis
+│   ├── hgcn.md               # HGCN analysis
+│   ├── hgcn_curriculum.md    # HGCN curriculum analysis
+│   ├── distance_stats.pdf
+│   ├── relation_stats.pdf
+│   └── triplets_stats.pdf
+├── data/                     # Generated data files (gitignored)
+│   ├── naics_descriptions.parquet
+│   ├── naics_relations.parquet
+│   ├── naics_distances.parquet
+│   └── naics_training_pairs.parquet
+├── checkpoints/              # Model checkpoints (gitignored)
+├── logs/                     # Training logs (gitignored)
+├── .github/workflows/        # CI/CD workflows
+│   ├── docs.yml              # Build and deploy docs to GitHub Pages
+│   └── tests.yml             # Run pytest with coverage, ruff linting
+├── pyproject.toml            # Project metadata and dependencies
+├── uv.lock                   # Locked dependency versions
+├── mkdocs.yml                # Documentation config
+├── .gitignore
+├── .markdownlint.jsonc       # Markdown linting rules
+├── scratch.ipynb             # Experimentation notebook
+└── README.md
 ```
-
-Generated data, checkpoints, logs and reports are separate artifacts. Do not confuse historical
-training logs or a real panel campaign with fixture verification.
-
-## Scoped Rules
-
-Each artifact's mechanics and the remote workflow's contracts live in `.claude/rules/`. Claude
-Code loads a rule when it reads or edits a file that the rule's `paths` match. A rule does not
-load for a command run or a diff review, so this file keeps every guardrail. Other agents, Codex
-included, read the rule before they change its area:
-
-- `.claude/rules/economic.md`: regressor outcome modes, economic reads, `decide` and pairing.
-- `.claude/rules/text-to-code.md`: the ITA panel's reads and tools, and their traps.
-- `.claude/rules/relatedness.md`: the relatedness panel's scores and status, and its traps.
-- `.claude/rules/remote.md`: the remote adapters, launch requirements, model cache and Plan 10.
 
 ## Key Concepts and Patterns
 
-### Shared Fields, Window and Fusion
+### 1. Hyperbolic Geometry (Lorentz Model)
 
-The fields are `title`, `description`, `examples`, `excluded` and `query`. Mark each present
-text before tokenization; every field shares the LoRA adapters. Resolve over-window channel
-text through committed window-fitting summaries; never silently truncate it. Token caches and
-checkpoint contracts record the summary hash. Descriptions and tokenizer/window identities
-belong to the token cache.
+The system implements **two levels** of hyperbolic geometry support:
 
-Masked mean has no parameters. Attention starts as masked mean. Under `fusion=moe`, only the
-experts' load-balancing term is added; other fusions do not call it. Exactly one affine map
-produces the d-dimensional projection.
+**Core Operations (`text_model/hyperbolic.py`):**
 
-### Three-Term Objective
+- `LorentzOps` class - Low-level Lorentz model operations
+- **Lorentz Inner Product:** `<x, y>_L = -x[0] * y[0] + x[1:] · y[1:]`
+- **Geodesic Distance:** `d(x, y) = arcosh(-<x, y>_L)`
+- **Exponential Map:** Projects tangent vectors from tangent space to hyperboloid
+- **Logarithmic Map:** Projects hyperboloid points to tangent space
 
-`task_loss` sums softmax probability over each query's named targets. Candidates are every code
-at that query's level plus its referencing codes. Phrase targets omit named codes lineal to the
-referring code; a target/referring-code overlap is refused. Training-role index entries and
-non-withheld phrases supply queries; held-out query text does not enter training.
+**Manifold Abstraction (`utils/hyperbolic.py`):**
 
-`code_code_loss` matches the softmax of `-D* / target_temperature` over all codebook codes except
-the anchor and its unary partner. It never reads exclusion data. `radial_loss` is mean squared
-error from live radius to `radial_step * (level - 1)`; it exists only in the hyperbolic arm, and
-a flat arm trains on the other two terms (Req 12). Both term weights and radial step default
-to 1. Task and code-code logits use independent learned positive scales, clamped to [0.01, 100]
-without weight decay. The total adds MoE balancing only under that fusion.
+- `LorentzManifold` class - High-level manifold interface with parallel transport
+- `CurvatureManager` - Phase-aware learnable or fixed curvature management
+- `ManifoldAdapter` - Wrapper with auto-projection and validation
+- `validate_hyperbolic_embeddings` - Numerical validation utilities
 
-### Radius and Precision
+**torch.compile Support (`utils/compile.py`):**
 
-The head computes `r = R * tanh(a / R)`, with a = norm(v), then maps the bounded tangent r u to
-`(cosh(r), sinh(r) u)`. Its origin guard handles zero v. Text curvature is fixed at 1 with no
-setting or learned parameter. In the hyperbolic arm, radius r is the radial quantity in text
-losses, health and reports.
+- `CompiledLorentzOps` - Drop-in replacement with fused operations
+- `maybe_compile` decorator - Conditional compilation based on config
+- `CompileConfig` - Mode, backend, and dynamic shape settings
+- Compiled ops: exp/log maps, distance, Minkowski dot, projection
 
-Float32 stable polar distances avoid cancellation when two large-radius points are nearby.
-CUDA uses `bf16-mixed` only in the backbone. Fusion, projection, head, distances and losses
-remain float32. CPU and MPS use `32-true`. The text Trainer has one device and refuses more.
-Lorentz operations with curvature arguments and the higher-level manifold utilities remain for
-HGCN/general callers; do not infer a text curvature option from them.
+### 2. Multi-Channel Architecture
 
-### Two-Stream Epoch and Code Cache
+Each NAICS code has **4 text channels**:
 
-An epoch visits every code anchor and eligible task query once, in seed/epoch permutations.
-The query count and `data_loader.queries_per_step` determine steps; the reference's 11,039
-queries at 128 give 87 steps, over which the 2,125 code anchors are distributed evenly.
-The training-pairs member remains validated in the bundle but is never read by text training.
-HGCN retains its separate streaming/sampling path.
+- **Title:** Short name (e.g., "Computer Systems Design Services")
+- **Description:** Detailed description of the industry
+- **Examples:** Example activities and products
+- **Excluded:** Related but excluded activities
 
-`refresh_code_cache` runs in eval/no-grad mode at fit start and each epoch end. Its detached
-candidate rows are replaced by the current step's live anchors. The embedding cache is rebuilt
-on resume; the token cache is a separate preprocessing artifact. No text validation loader is
-built.
+Each channel is encoded by a **separate LoRA-adapted transformer** (via PEFT library) to capture
+channel-specific semantics.
 
-### Model Mixins
+### 3. Mixture-of-Experts (MoE)
 
-| Mixin | Responsibility |
-|-------|----------------|
-| `LossMixin` | MoE load balancing under `fusion=moe` |
-| `LoggingMixin` | Epoch loss means, scales and per-level radius mean/SD |
-| `OptimizerMixin` | AdamW, warmup/plateau and post-step scale clamping |
+- **Top-k Gating:** Routes each input to the top-k most relevant experts (k=2)
+- **Load Balancing:** Auxiliary loss ensures even expert utilization
+- **Implementation:** `text_model/moe.py` (with torch.compile for gating ops)
+- **Purpose:** Learns adaptive fusion of the 4 channel embeddings
 
-The model itself coordinates losses, cache refresh, monitor reads and checkpoint metadata.
+### 3.5. Model Mixin Architecture
 
-### Monitor, Epoch Summary and Selection
+The `NAICSContrastiveModel` is decomposed into **functional mixins** for maintainability:
 
-After cache refresh, `OutcomeMonitor` reads outcome validation through `OutcomePanel.score_logged`.
-Its float64 MRR, `val/outcome_mrr`, selects the earliest highest-MRR epoch, controls the plateau
-scheduler and drives early stopping. It records training-run id, seed, epoch and matrix
-fingerprint in the selection log and durable `monitor_reads.jsonl`. Test splits stay sealed.
+| Mixin | Location | Responsibility |
+|-------|----------|----------------|
+| `DistributedMixin` | `mixins/distributed.py` | Global batch sampling, `all_gather` utilities |
+| `LossMixin` | `mixins/loss.py` | Hierarchy loss, LambdaRank, radius regularization |
+| `CurriculumMixin` | `mixins/curriculum.py` | Hard negative mining, router-guided sampling |
+| `LoggingMixin` | `mixins/logging.py` | Training/validation metric logging |
+| `ValidationMixin` | `mixins/validation.py` | Validation step, embedding evaluation |
+| `OptimizerMixin` | `mixins/optimizer.py` | Optimizer and LR scheduler configuration |
 
-`epoch_summary.jsonl` records the same MRR plus loss/task, code_code, radial and total, both
-logit scales, and radius mean/SD at levels 2–6. `loss/radial` appears only for the hyperbolic
-arm. MoE includes load-balancing loss. Health values come from `_log_health()`'s Python floats,
-not rounded Lightning callback metrics.
-`tools visualize --summary PATH` writes one `epoch_metrics.png` figure with four panels.
+**Benefits:**
 
-Structural metrics are no longer text validation or scheduler controls. `tools diagnostics`
-reports Req 6 without thresholds or adoption. HGCN keeps structural logging and its graph
-curriculum. The outcome and two regressor panels decide adoption under Req 5.
+- Separation of concerns for easier testing and debugging
+- Each mixin can be modified independently
+- Clear ownership of functionality
+- Reduced file size for the main model class
 
-Text→code's own judge is the ITA panel (`ita_text`, `panels/ita.py`), which scores ITA
-employer-written descriptions. Its pairs split by a salted hash of `description_key` into a
-validation part, which selects, and a sealed part. The sealed part opens only through
-`ItaPanel.open_sealed` and is read once, at embedding roadmap Stage 12. The outcome panel's
-validation split is reported beside it and decides nothing for text→code, and its test split
-stays sealed. No ITA pair enters training, and no code or test reads a real pair. The reads, the
-tools and the traps are in `.claude/rules/text-to-code.md`.
+### 4. Dynamic Structure-Aware Curriculum Learning (SADC)
 
-Relatedness's own judge is the relatedness panel (`relatedness_co_ownership`,
-`panels/relatedness.py`), which scores ITA co-ownership. Its anchor industries split by a salted
-hash of the six-digit code into a validation part, which selects, and a sealed part. The sealed
-part opens only through `RelatednessPanel.open_sealed` and is read once, at redesign roadmap
-Stage 7b. No co-ownership row enters training, and no code or test reads a real table. Nothing
-logs a read of either panel's raw sealed rows (`ItaPanel`'s pairs, `panel.co_ownership`), so a
-review must catch one. The scores, the status and the traps are in `.claude/rules/relatedness.md`.
+**Text Model Curriculum** uses a dynamic, structure-aware approach that adapts based on the
+hierarchical structure of NAICS codes:
 
-### Checkpoint Contract and Exact Resume
+- Dynamically adjusts training difficulty based on code relationships
+- Leverages tree distance and exclusion relationships
+- Adapts negative sampling strategy based on training progress
+- Three-phase system with dynamic transitions
 
-The contract identifies objective `req11-v1`, bundle, encoder and preprocessing. Old objective
-checkpoints are refused before model loading in training, export, outcome reads and the HGCN
-feeder. Nothing migrates weights into this objective.
+**Key Files:**
 
-Exact resume also compares saved constructor hyperparameters against the current config: LoRA
-rank/alpha/dropout always, and MoE expert count/top-k/hidden dimension/load-balancing coefficient
-under active MoE fusion. Missing required values fail closed; inactive MoE controls are ignored.
-Campaign preflight checks both last and selected checkpoints before exports or decision reads.
-The literal 21-key `run_settings` identity and finished artifacts remain unchanged.
+- `text_model/curriculum.py` - Dynamic curriculum scheduler implementation
+- `text_model/dataloader/streaming_dataset.py` - Structure-aware sampling
 
-Exact resume requires the same experiment directory, seed and all 21 `run_settings`, including
-budget, precision, clipping and accumulation, as well as the contract. Fresh starts refuse
-used checkpoint directories. Resume only `--ckpt-path last`; an older kept checkpoint can rewind
-records and is not the operator continuation path.
+### 5. False Negative Mitigation
 
-The cache is rebuilt. Monitor and summary files retain their original lines through the
-restored epoch, prune later interrupted lines and continue. An early-stopped run exits 1 with
-`early stopping ended the run at epoch k`; a launcher must regard it as finished. A spent epoch
-budget is a harmless no-op. Changing max_epochs is a settings mismatch, not an extension.
-`--checkpoint-load-mode` accepts only `exact`.
+**Problem:** In contrastive learning, some "negative" samples may actually be semantically
+similar to the anchor (false negatives), harming training.
 
-`training.trainer.val_check_interval` remains a parsed field but is unread by the text Trainer.
-The monitor runs once at epoch end, without in-sample validation.
+**Solutions:** The system provides **configurable false negative strategies**:
 
-### Reference Campaign and Verification
+1. **Eliminate:** Mask false negatives from contrastive denominator (set similarity to `-inf`)
+2. **Attract:** Apply auxiliary loss to attract false negatives to anchor
+3. **Hybrid:** Combine both strategies
 
-Train seeds 1–10 with the same settings on Lambda CUDA, then perform decision reads on the Mac.
-`tools sweep --runs '...{seed}' --seed ...` checks every seed before any export or decision read.
-It requires complete monitor epochs, consistent panel/run/seed/settings identities, an
-unambiguous earliest best checkpoint and exact saved best score. A selected epoch with a
-versioned sibling is refused. Each arm record carries all monitor reads and three panel reads
-per seed: outcome, regressor seen and regressor held-out at level 6.
+**Detection:** Curriculum-based clustering periodically clusters embeddings to identify false
+negatives sharing the same cluster as anchor.
 
-Fix the reference margins with `tools margins --multiple 3` before candidate monitor or decision
-reads, then use `tools decide`. Use the cached arm backbone revision for comparison with the
-frozen text-only table; the comparator cannot supply the arm's revision.
+**Key Files:**
 
-`tools radius-report` reads the saved seed's first batch and exported table on the CPU without
-reading a panel. It verifies anchor-radius gradients, per-level SD > 1e-3, positive distinct
-sector radii, manifold error and chunked distance precision, plus gradients for the three terms
-and both scales. A failed criterion writes the report and exits 1.
+- `text_model/false_negative_strategies.py` - Strategy configuration
+- `text_model/hyperbolic_clustering.py` - Clustering-based detection
 
-The regressor panel reads `level` by default and `growth` on the same rows and folds. One opening
-of a regime's outer set counts for both outcomes (Req 22). `tools regressor-panel` and
-`tools sweep` read level mode only, so no candidate's growth error exists before the economic
-margin (Req 24). `tools decide` refuses a candidate that read before the margins, and paired reads
-must share one `uv.lock` on macOS arm64. The growth margins were fixed once, on 2026-10-17
-(`specs/findings/growth-margins.md`). Never run `tools growth-margins` again: nothing in the
-code refuses a second run, and every economic candidate is decided against that record. In
-Claude Code sessions, the project hook `.claude/hooks/evidence_guard.py` denies it. The economic
-decision was recorded on 2026-11-18 (`specs/findings/economic-decision.md`): no candidate is
-adopted, and the reference `covariates+ancestors` stands. The mechanics are in
-`.claude/rules/economic.md`.
+### 6. Decoupled Contrastive Learning (DCL)
 
-### Remote Workflow and Phase 2 Boundary
+Standard InfoNCE loss can have gradient issues. DCL decouples positive and negative terms:
 
-Five `remote` CLI adapters call `RemoteWorkflow`: up/train/sync/finish/status. Canonical inputs
-travel explicitly and are never rebuilt on an instance. Only safe=true finish prints
-`Safe to terminate`; abandon records possible loss and stays unsafe. The adapters' contracts,
-launch requirements, model cache and Plan 10 history are in `.claude/rules/remote.md`. See
-[remote workflow](docs/remote_workflow.md) and [remote API](docs/api/remote.md).
+```python
+L = (-pos_sim + logsumexp(neg_sims)).mean()
+```
 
-Plan 10's qualification covers the recorded private source only: native readiness for a public
-release or a later campaign needs its own qualification on a new experiment, never
-`plan10_smoke`, and stays an open item in `specs/deferred_items.md`. These fixtures execute no
-real Lambda campaign. A session on the primary checkout sets the manifests in its gitignored
-`conf/local.yaml`; no private config commit is replayed or held. Held config SHAs that completed
-plans and findings cite stay reachable locally under `refs/held/*` in the primary clone; never
-push them. Exports, QCEW, stores and decisions stay on the Mac; remote selection logs stay
-separate and sealed test/outer splits stay closed.
+This provides better gradient flow and numerical stability.
+
+**Implementation:** `text_model/loss.py` - `HyperbolicInfoNCELoss`
+
+### 7. Advanced Graph Curriculum System
+
+The **HGCN refinement stage** uses a sophisticated **4-phase metric-driven curriculum**:
+
+**Architecture:** Event-driven with centralized controller
+
+**Phases:**
+
+1. **Anchoring** - Hub nodes, uniform sampling, high curvature
+2. **Expansion** - Tail nodes, adaptive margins (MACL)
+3. **Discrimination** - Hard negative mining
+4. **Stabilization** - Full graph, knowledge distillation
+
+**Key Components:**
+
+- **Controller** (`curriculum/controller.py`) - Phase transitions based on validation metrics
+- **Event Bus** (`curriculum/event_bus.py`) - Event-driven coordination
+- **Adaptive Loss** (`curriculum/adaptive_loss.py`) - MACL (Margin-Adaptive Curriculum Learning)
+  with confidence tracking
+- **Sampling** (`curriculum/sampling.py`) - Phase-specific samplers (Hub, Difficulty-Weighted,
+  Hard Negative, Blended)
+- **Monitoring** (`curriculum/monitoring.py`) - Progress analysis, HTML/Markdown reports,
+  visualizations
+- **Preprocessing** (`curriculum/preprocess_curriculum.py`) - Node scoring, difficulty thresholds,
+  relation cardinality
+
+### 8. Distributed Training (Multi-GPU)
+
+The codebase supports **global batch sampling** across multiple GPUs:
+
+- Uses `torch.distributed.all_gather` to collect embeddings from all ranks
+- Enables hard negative mining across the global batch
+- **Critical:** Gradients flow back through `all_gather` operation
+
+**Implementation:** `text_model/naics_model.py` - `gather_embeddings_global()`
+
+### 9. Validation and Configuration System
+
+**Validation System** (`utils/validation.py`):
+
+- Data path validation
+- Parquet schema validation (descriptions, distances, relations, triplets)
+- Training configuration validation
+- Tokenization cache validation
+- Returns `ValidationResult` with warnings and errors
+- `require_valid_config` - Raises on validation failure
+
+**Configuration System** (`utils/config.py`):
+
+- Pydantic-based configuration models with validation
+- Comprehensive config classes for all subsystems
+- `load_config` function with environment variable support
+- Hydra-style YAML configuration files
+
+### 10. Hardware Detection and Optimization
+
+**Training Utilities** (`utils/training.py`):
+
+- `detect_hardware` - Automatic GPU/CPU/MPS detection
+- `get_gpu_memory_info` - Memory statistics
+- `HardwareInfo` dataclass - Capability tracking
+- `CheckpointInfo` - Checkpoint metadata
+- `TrainingResult` - Training outcome tracking
+- `create_trainer` - PyTorch Lightning Trainer factory
+- `resolve_checkpoint` - Smart checkpoint path resolution
+
+**Backend** (`utils/backend.py`):
+
+- Device selection (CUDA, MPS, CPU)
+- GPU memory detection
+- Directory setup utilities
 
 ## Development Setup
 
+### Initial Setup
+
 ```bash
+# Clone repository
 git clone https://github.com/lowmason/naics-embedder.git
 cd naics-embedder
-uv sync
-uv run naics-embedder --help
-```
 
-Use `.python-version`'s Python 3.12 with the locked dependencies. CI also tests Python 3.10;
-use a separate environment to check that version rather than replacing `.venv`.
+# Install uv (if not already installed)
+pip install uv
+
+# Install dependencies
+uv sync
+```
 
 ### Running Commands
 
-```bash
-uv run naics-embedder data all
-uv run naics-embedder train
-uv run naics-embedder train --ckpt-path last
-uv run naics-embedder tools config
-uv run naics-embedder tools visualize --summary checkpoints/reference/epoch_summary.jsonl
-uv run naics-embedder tools sweep --help
-uv run naics-embedder tools radius-report --help
-uv run naics-embedder tools diagnostics --help
-```
+All commands use the `naics-embedder` CLI via `uv run`:
 
-`data supervision` prints the exact manifest path. Put it in the gitignored `conf/local.yaml`
-(copy `conf/local.example.yaml`): `config.supervision.manifest_path` for training, tools and
-remote, and `graph.supervision_manifest_path` for HGCN. It may set only those two keys, each a
-repo-relative path under `data/`. Commands read it after the tracked YAML and before `key=value`
-overrides; `tools config` marks a manifest it set. `NAICS_EMBEDDER_LOCAL_CONFIG=off` ignores the
-file and any other value names a file to read instead; the test suite sets `off`. Retired
-relations/distances/triplets commands build nothing and exit 1. The manifest gate cannot be
-skipped. HGCN reads `conf/graph.yaml`, then the override's graph manifest, and runs with
-`uv run python -m naics_embedder.graph_model.hgcn`.
+```bash
+# Show help
+uv run naics-embedder --help
+
+# Data preparation commands
+uv run naics-embedder data preprocess  # Download and preprocess NAICS data
+uv run naics-embedder data relations   # Compute relation metrics
+uv run naics-embedder data distances   # Compute distance metrics
+uv run naics-embedder data triplets    # Create training triplets
+uv run naics-embedder data all         # Run all data preparation steps
+
+# Training commands
+uv run naics-embedder train            # Train model
+uv run naics-embedder train --config conf/my_config.yaml  # Custom config
+
+# Tools commands
+uv run naics-embedder tools config     # Show current configuration
+uv run naics-embedder tools visualize  # Visualize training metrics
+uv run naics-embedder tools investigate  # Investigate hierarchy correlation
+```
 
 ### Running Tests
 
 ```bash
-uv run pytest -n auto -q
-uv run pytest tests/unit/test_loss.py
-uv run pytest --cov=naics_embedder
-UV_PYTHON=3.10 UV_PROJECT_ENVIRONMENT=/tmp/naics-py310 uv run pytest -n auto
-```
+# Run all tests
+uv run pytest
 
-The current suite collects **5,710 tests**. Actual skip counts depend on local data and hardware
-capabilities, including MPS. Tests use fixture data and tiny models. Collection counts are not
-coverage percentages. Do not read real sealed splits or run a real campaign to verify
-an ordinary code/doc change.
+# Run with coverage
+uv run pytest --cov=naics_embedder
+
+# Run specific test file
+uv run pytest tests/unit/test_encoder.py
+
+# Run with parallelization
+uv run pytest -n auto
+```
 
 ## Code Style and Conventions
 
 ### Python Formatting
 
-**Tools** (both configured in `pyproject.toml`, both run by `scripts/format_code.sh`):
+**Tools:**
 
-- **YAPF:** The formatter. It owns layout: line wrapping, blank lines, bracket placement.
-- **Ruff:** The linter (E, F, I, Q rules), plus import sorting via `ruff check --fix`.
-  **Never run `ruff format`**: it forces double quotes (which the Q rules reject) and 2 blank
-  lines between top-level definitions, which would rewrite nearly every file.
+- **Ruff:** Linting and import sorting
+- **YAPF:** Detailed formatting (spacing, chaining, alignment)
 
 **Key Rules (from `pyproject.toml`):**
 
-- **Line length:** YAPF wraps at 100 characters; ruff's E501 allows up to 105 for lines YAPF
-  cannot split
-- **Quotes:** Single quotes (`'` not `"`), including `'''` docstrings
-- **Blank lines:** 1 between top-level definitions, and 1 after the import block
-- **Indentation:** 4 spaces; closing brackets dedented onto their own line
-- **Imports:** Sorted by ruff's isort rules (I)
-- **Method chaining:** YAPF packs a chain onto as few lines as fit and splits before a `.` only
-  when a line overflows. To keep a vertical Polars chain, fence it, as `data/download_data.py`
-  does:
+- **Line length:** 100 characters
+- **Quotes:** Single quotes preferred (`'` not `"`)
+- **Blank lines:** 1 after top-level definitions
+- **Indentation:** 4 spaces
+- **Method chaining:** Dot-aligned, split before dot
+- **Imports:** Sorted with `ruff` (E, F, I, Q rules)
+
+**Example:**
 
 ```python
-# yapf: disable
+# Good: single quotes, dot-aligned chaining
 result = (
     df
     .filter(pl.col('code').is_not_null())
     .select(['code', 'title', 'description'])
     .collect()
 )
-# yapf: enable
+
+# Bad: double quotes, no alignment
+result = df.filter(pl.col("code").is_not_null()).select(["code", "title", "description"]).collect()
 ```
 
 **Format Code:**
 
 ```bash
-# Files changed on your branch vs origin/main, including uncommitted and untracked ones
+# Use the formatting script (recommended)
 ./scripts/format_code.sh
 
-# Specific files or directories
-./scripts/format_code.sh src/naics_embedder/text_model/loss.py
-
-# Check only: exits non-zero on lint issues or files YAPF would reformat
-./scripts/format_code.sh --check src/naics_embedder/text_model/loss.py
+# Or manually:
+uv run yapf -i -r src/
+uv run ruff check src/
+uv run ruff format src/
 ```
-
-**Keep the tree clean:** `ruff check src/ tests/` and `./scripts/format_code.sh --check --all` both
-pass, and CI's `lint` job fails if either stops passing. Format the files your change touches,
-don't mass-fix unrelated code, and keep `./scripts/format_code.sh --all` out of feature PRs.
 
 ### Markdown Formatting
 
-**Rules (from `.markdownlint.jsonc`, which is gitignored, so fresh clones don't have it):**
+**Rules (from `.markdownlint.jsonc`):**
 
+- **Line length:** 100 characters (code blocks and tables exempt)
 - **Headings:** 1 blank line above and below
 - **Lists:** Indent by 2 spaces
 - **Max consecutive blank lines:** 1
-
-**Convention (not linted, since that file disables the MD013 line-length rule):**
-
-- **Line length:** 100 characters (code blocks and tables exempt)
 
 ### Section Dividers
 
@@ -466,7 +511,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 logger.info('Starting training...')
-logger.warning('Skipping hierarchy metrics: node codes unavailable')
+logger.warning('Curvature out of bounds, clamping to safe range')
 logger.error('Failed to load checkpoint')
 ```
 
@@ -475,7 +520,13 @@ logger.error('Failed to load checkpoint')
 Use type hints for function signatures:
 
 ```python
-def radial_loss(radius: torch.Tensor, levels: torch.Tensor, radial_step: float) -> torch.Tensor:
+from typing import Optional, Dict, List, Tuple
+
+def compute_distance(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    curvature: float = 1.0
+) -> torch.Tensor:
     ...
 ```
 
@@ -500,197 +551,710 @@ def exp_map_zero(x_tan: torch.Tensor, c: float = 1.0) -> torch.Tensor:
 
 ## Common Development Tasks
 
-### Change the Text Objective or Loader
-
-Edit `text_model/loss.py`, `naics_model.py`, `supervision/queries.py`, `code_targets.py`, or
-`text_model/dataloader/datamodule.py` as appropriate. Write a failing behavior test first. Check
-query candidate/target identities, unary masks, live-anchor replacement and radius/scale
-gradients, rather than merely mirroring the formula. Update the config contract deliberately;
-settings are compared on exact resume and campaign preflight.
-
-### Change Configuration
-
-Use Pydantic models in `utils/config.py` and keys that the current code reads. For a fresh run:
+### 1. Adjusting Training Configuration
 
 ```bash
-uv run naics-embedder train experiment_name=reference-small \
-  data_loader.queries_per_step=64 training.learning_rate=1e-5
+# Edit the main configuration file
+# Adjust hyperparameters (learning_rate, max_epochs, batch_size, etc.)
+# in conf/config.yaml
+
+# Run training with modified config
+uv run naics-embedder train
+
+# Override specific parameters at runtime (Hydra-style)
+uv run naics-embedder train training.learning_rate=1e-4 data_loader.batch_size=16
 ```
 
-Do not reintroduce removed objective/mining/curvature settings or bypass bundle validation.
-`tools config` validates the YAML over defaults and displays the run inputs and settings.
-`conf/local.yaml` is not a settings channel: it sets only the two supervision manifests, and
-refuses any other key, because a remote instance never sees it.
+**Note:** The project uses dynamic Structure-Aware Curriculum Learning. Training difficulty
+adapts automatically based on the NAICS hierarchical structure and training progress.
 
-### Debug Training or Add Metrics
+### 2. Modifying Loss Functions
 
-Reproduce a failure with a fixture first. Use the epoch summary for term means, scales and
-radius spread, and the radius report for live gradients and precision. MRR is the text control
-score. Keep structural diagnostics separate from selection; adding a statistic must not create
-a second checkpoint selector. HGCN metrics belong in its graph/metrics modules.
+**Location:** `src/naics_embedder/text_model/loss.py`
 
-### Work on HGCN
+**Key losses:**
 
-Keep the graph curriculum and sampler changes in `graph_model/`; the text model has no phase
-curriculum. Validate graph bundle paths with `GraphConfig`. The graph stage retains triplet loss,
-per-level radial regularization, curvature utilities and structural statistics. Its full
-evaluation currently uses curvature 1; a non-unit-curvature correction is a separate concern.
+- `HyperbolicInfoNCELoss` - Decoupled contrastive loss in Lorentz space
+- `HierarchyPreservationLoss` - Encourages distance correlation with ground truth
+- `RankOrderPreservationLoss` - Spearman rank correlation loss
+
+**Steps:**
+
+1. Edit the loss class in `loss.py`
+2. Adjust loss weights in `conf/config.yaml` under `loss:` section
+3. Re-run training to test changes
+
+### 3. Adding New Evaluation Metrics
+
+**Location:** `src/naics_embedder/text_model/evaluation.py`
+
+**Existing metrics:**
+
+- `EmbeddingStatistics` - Radius, norm, diversity
+- `HierarchyMetrics` - Distance correlation, MAP, level consistency
+
+**Steps:**
+
+1. Add new metric computation in `evaluation.py`
+2. Update `EmbeddingEvaluator.evaluate()` to call new metric
+3. Modify `naics_model.py` validation step to log new metric
+4. Add corresponding test in `tests/unit/test_evaluation.py`
+
+### 4. Debugging Training Issues
+
+**Check hyperbolic validity:**
+
+```python
+from naics_embedder.utils.hyperbolic import validate_hyperbolic_embeddings
+
+# After computing embeddings
+is_valid = validate_hyperbolic_embeddings(embeddings_hyp, curvature=1.0, tolerance=1e-5)
+if not is_valid:
+    logger.warning('Embeddings not on Lorentz manifold!')
+```
+
+**Investigate low hierarchy correlation:**
+
+```bash
+uv run naics-embedder tools investigate
+```
+
+**Visualize training metrics:**
+
+```bash
+uv run naics-embedder tools visualize
+```
+
+**Check validation results:**
+
+```python
+from naics_embedder.utils.validation import validate_data_paths, validate_training_config
+
+# Validate data files
+result = validate_data_paths('data')
+if not result.is_valid:
+    print(result.errors)
+
+# Validate training config
+result = validate_training_config(config)
+if not result.is_valid:
+    print(result.errors)
+```
+
+### 5. Working with Configuration
+
+**Pydantic Configuration System:**
+
+The project uses Pydantic for type-safe configuration with automatic validation.
+
+**Load and validate config:**
+
+```python
+from naics_embedder.utils.config import load_config, Config
+
+config = load_config('conf/config.yaml')  # Automatically validated
+```
+
+**Override config at runtime:**
+
+```bash
+# Override single value
+uv run naics-embedder train training.learning_rate=2e-4
+
+# Override multiple values
+uv run naics-embedder train \
+  training.learning_rate=2e-4 \
+  data_loader.batch_size=16 \
+  loss.hierarchy_weight=0.5
+```
+
+**View effective config:**
+
+```bash
+uv run naics-embedder tools config
+```
+
+### 6. Working with Graph Curriculum System
+
+**Preprocess curriculum data:**
+
+```python
+from naics_embedder.graph_model.curriculum import preprocess_curriculum_data
+
+# Generate node scores and difficulty thresholds
+preprocess_curriculum_data(
+    distances_path='data/naics_distances.parquet',
+    relations_path='data/naics_relations.parquet',
+    output_dir='data'
+)
+```
+
+**Monitor curriculum training:**
+
+```python
+from naics_embedder.graph_model.curriculum import CurriculumAnalyzer
+
+analyzer = CurriculumAnalyzer()
+# .. during training ..
+report = analyzer.generate_report(output_path='reports/curriculum.md')
+```
+
+**Customize curriculum phases:**
+
+Edit phase configurations in `conf/config.yaml` under `graph_curriculum:` section or use the
+controller programmatically.
+
+## Important Implementation Details
+
+### 1. Gradient Checkpointing
+
+**Enabled by default** to save GPU memory:
+
+```python
+# In encoder.py
+if use_gradient_checkpointing:
+    for channel in self.channels:
+        self.encoders[channel].enable_input_require_grads()
+        self.encoders[channel].base_model.gradient_checkpointing_enable()
+```
+
+**Trade-off:** Reduces memory usage at the cost of ~20% slower training.
+
+### 2. Curvature Management
+
+**Two approaches:**
+
+1. **Clamped curvature** (`text_model/hyperbolic.py`) - Clamps to safe range `[0.1, 10.0]`
+2. **Managed curvature** (`utils/hyperbolic.py`) - `CurvatureManager` with learnable or fixed
+   curvature
+
+Both prevent numerical instability in hyperbolic operations.
+
+### 3. Mixed Precision Training
+
+**Enabled by default** via PyTorch Lightning:
+
+```yaml
+# In conf/config.yaml
+training:
+  trainer:
+    precision: "16-mixed"
+```
+
+**Benefits:** ~2x speedup and ~50% memory reduction on modern GPUs.
+
+### 3.5. torch.compile Optimization
+
+Core Lorentz operations use **PyTorch 2.0+ torch.compile** for kernel fusion:
+
+```python
+from naics_embedder.utils.compile import (
+    CompileConfig,
+    set_compile_config,
+    CompiledLorentzOps,
+    benchmark_compile_speedup,
+)
+
+# Configure compile behavior
+set_compile_config(CompileConfig(
+    enabled=True,               # Default: True if PyTorch 2.0+
+    mode='reduce-overhead',     # Best for repeated small ops
+    backend='inductor',         # Default, best performance
+    dynamic=True,               # Support varying batch sizes
+))
+
+# Use compiled operations
+ops = CompiledLorentzOps.get_instance()
+x_hyp = ops.exp_map_zero(tangent_vectors, c=1.0)
+
+# Benchmark speedup
+results = benchmark_compile_speedup(batch_size=256)
+print(f"Speedup: {results['exp_map']['speedup']:.2f}x")
+```
+
+**Disable via environment variable:**
+
+```bash
+NAICS_DISABLE_COMPILE=1 uv run naics-embedder train
+```
+
+**Compiled operations:**
+
+- `compiled_exp_map_zero`, `compiled_log_map_zero`
+- `compiled_lorentz_distance`, `compiled_minkowski_dot`
+- `compiled_project_to_hyperboloid`
+- MoE gating softmax operations
+- Hard negative mining margin computations
+
+### 4. Streaming Datasets
+
+Data is loaded via **streaming Polars datasets** to handle large-scale data efficiently:
+
+- **Implementation:** `text_model/dataloader/streaming_dataset.py`
+- **Benefits:** Low memory footprint, fast random access via PyArrow
+- **Format:** Parquet files with efficient columnar storage
+
+### 5. Tokenization Caching
+
+Tokenized inputs are **cached to disk** to avoid re-tokenization:
+
+- **Implementation:** `text_model/dataloader/tokenization_cache.py`
+- **Cache location:** `data/*.cache`
+- **Invalidation:** Automatic on tokenizer or data changes (hash-based)
+
+### 6. Checkpoint Management
+
+**Checkpoint structure:**
+
+```bash
+checkpoints/
+├── <experiment_name>/
+│   ├── last.ckpt                       # Last checkpoint (for resuming)
+│   ├── naics-epoch=X-val_loss=Y.ckpt  # Checkpoints by epoch/loss
+│   └── config.yaml                     # Config snapshot for this run
+```
+
+**Resume training:**
+
+```bash
+# Resume from last checkpoint
+uv run naics-embedder train --ckpt-path last
+
+# Resume from specific checkpoint
+uv run naics-embedder train --ckpt-path checkpoints/my_experiment/naics-epoch=5-val_loss=0.1234.ckpt
+```
+
+### 7. Warning Management
+
+The system uses **centralized warning suppression** (`utils/warnings.py`):
+
+- Suppresses known benign warnings from dependencies
+- Documents rationale for each suppressed warning
+- Applied globally via `cli/cli.py` at startup
+
+```python
+from naics_embedder.utils.warnings import configure_warnings, list_suppressed_warnings
+
+configure_warnings()  # Apply all suppressions
+warnings_list = list_suppressed_warnings()  # Get list of suppressed warnings
+```
 
 ## Testing and Validation
 
-There are 122 unit files and two integration files. Important current seams include:
+### Test Suite
 
-- `test_supervision_queries.py` and `test_supervision_code_targets.py`: query/target identities
-  and unary masks. `test_loss.py` and `test_hyperbolic.py`: three terms, live-radius head and
-  stable polar distance. `test_heads.py`: the geometry arms' heads, distances and read maps.
-- `test_datamodule.py`, `test_monitor.py`, `test_selection_log_guard.py`: two-stream epochs,
-  candidate cache, monitor reads and fail-closed selection-log guards.
-- `test_cli_training.py`, `test_utils_training.py`, `test_checkpoint_contract.py`:
-  contracts, exact resume, stopped runs and settings guards.
-- `test_checkpoint_runner.py`, `test_radius_report.py`, `test_epoch_summary.py`,
-  `test_visualize_metrics.py`: campaign preflight, radius checks and durable health artifacts.
-- `test_local_config.py`: `conf/local.yaml`'s two keys and `data/` paths, its place between the
-  tracked YAML and overrides, its root and env var, and the graph config's explicit fields.
-- Each artifact's tests: the economic, text→code and relatedness rules in `.claude/rules/` list
-  them. All of them read fixture tables only.
-- `integration/test_reference_training.py`: tiny-backbone Trainer runs, earliest-best selection,
-  schedule/early stopping, health records and exact resume.
-- `test_claude_hooks.py`: the two project Claude Code hooks, run as Claude Code runs them: the
-  evidence guard's denials, asks and silences, the format check's paths and exit codes, and their
-  Python 3.9 syntax.
-- Graph, panel, resampling and decision tests cover their separate interfaces.
+The project has a comprehensive test suite with **~9,093 lines** of test code across **19 unit
+test files**:
 
-Keep generated fixture outputs under `tmp_path`. Use reference fixture bundles instead of real data.
-`tests/conftest.py` sets `NAICS_EMBEDDER_LOCAL_CONFIG=off` before any fixture runs, so no test reads
-a developer's `conf/local.yaml`; `test_local_config.py` turns it on in a tmp checkout. Run
-meaningful target tests and the full suite before claiming completion. Measure coverage with
-pytest-cov when needed; test counts alone do not establish it.
+```bash
+# Run all tests
+uv run pytest
 
-### Platform Gotchas
+# Run with coverage report
+uv run pytest --cov=naics_embedder --cov-report=html
 
-- Rich output wraps at 80 columns on CI but not locally. Match CLI output on
-  `output.replace('\n', '')`, and reproduce a CI failure with `COLUMNS=80`.
-- On MPS, `.to(device='cpu', dtype=torch.float64)` raises. Use `.cpu().to(torch.float64)`.
-  CI has no MPS, so guard such code with a test that skips unless MPS is present.
-- `pl.DataFrame(array, schema=...)` transposes a square array. Pass `orient='row'`, and avoid
-  fixtures where the code count equals the dimension.
-- `addopts` sets `-v`, so count tests with `uv run pytest --collect-only -q -q`.
+# Run specific test file
+uv run pytest tests/unit/test_encoder.py
+
+# Run tests in parallel
+uv run pytest -n auto
+
+# Run tests with verbose output
+uv run pytest -v
+```
+
+### Key Test Files
+
+- `test_config.py` - Configuration validation
+- `test_curriculum.py` - Text curriculum
+- `test_graph_curriculum.py` - Graph curriculum system (all components)
+- `test_datamodule.py` - Data loading
+- `test_encoder.py` - Multi-channel encoding
+- `test_evaluation.py` - Evaluation metrics
+- `test_hyperbolic.py` - Lorentz operations
+- `test_loss.py` - Loss functions
+- `test_moe.py` - Mixture-of-Experts
+- `test_naics_model.py` - Main model
+- `test_streaming_dataset.py` - Streaming datasets
+- `test_tokenization_cache.py` - Tokenization cache
+
+### Manual Testing
+
+```bash
+# Test data pipeline
+uv run naics-embedder data all
+
+# Test training (quick)
+uv run naics-embedder train training.trainer.max_epochs=2
+
+# Validate configuration
+uv run naics-embedder tools config
+```
+
+### Validation Metrics
+
+During training, the model computes validation metrics every epoch:
+
+- **Hyperbolic radius:** Mean radius of embeddings (should be stable)
+- **Hierarchy correlation:** Spearman correlation between learned and ground-truth distances
+- **Mean Average Precision (MAP):** Retrieval quality
+- **Diversity:** Average pairwise distance (should not collapse)
+
+**Expected values (after convergence):**
+
+- Hierarchy correlation: > 0.7
+- MAP: > 0.6
+- Mean radius: 2.0-4.0 (depends on data and curvature)
 
 ## CI/CD and Documentation
 
-`.github/workflows/tests.yml` runs on pull requests and pushes to main/master. With locked
-dependencies, it runs Ruff and YAPF in a Python-3.12 `lint` job, pytest/coverage in a `test` job
-on Python 3.10 and 3.12, and `mkdocs build --strict` in a Python-3.12 `docs` job, so PR CI builds
-the docs strictly. The GitHub Pages deploy, `.github/workflows/docs.yml`, runs only on pushes to
-main/master or a manual dispatch, so PR CI never exercises a `docs.yml` edit until it merges. Run
-these checks, including the strict docs build, locally before pushing:
+### GitHub Actions
+
+**Workflows:**
+
+1. **Documentation** (`.github/workflows/docs.yml`)
+   - **Trigger:** Push to `main` or `master` branch
+   - **Action:** Build and deploy MkDocs documentation to GitHub Pages
+   - **Output:** <https://lowmason.github.io/naics-embedder/>
+
+2. **Tests** (`.github/workflows/tests.yml`)
+   - **Trigger:** Push, pull request
+   - **Action:** Run pytest with coverage (Python 3.10, 3.12), ruff linting
+   - **Reports:** Coverage reports uploaded to artifacts
+
+### Documentation
+
+**Build locally:**
 
 ```bash
-uv run ruff check src/ tests/
-./scripts/format_code.sh --check --all
-uv run mkdocs build --strict
+# Build docs
+uv run mkdocs build
+
+# Serve locally with live reload
+uv run mkdocs serve
 ```
 
-Format only touched Python files with `scripts/format_code.sh`; the full `--check --all` gate is
-read-only. Never use `ruff format`. New API pages use mkdocstrings and must appear in
-`docs/.nav.yml`. Re-point links when removing a heading, and check rendered anchors as well as
-the strict build. Public rendered docstrings must document their arguments accurately.
+**View at:** <http://localhost:8000>
 
-## Claude Code Hooks
+**Update API docs:**
 
-`.claude/settings.json` registers two project hooks. They run in every Claude Code session on this
-checkout and on worktrees cut from a commit that has them:
+API documentation is **auto-generated** from docstrings using `mkdocstrings`. The system has
+**27 API reference pages**.
 
-- `.claude/hooks/evidence_guard.py` (PreToolUse, on Bash and the Terminal panel's
-  `mcp__terminal__run_in_terminal`) denies `tools growth-margins` and `ruff format`. It asks for
-  the owner's approval before a tools command that reads a real panel: `outcome-baseline`,
-  `regressor-panel`, `margins`, `decide`, `economic-read`, `outcome-panel`, `ita-read` and
-  `sweep`. `--help`, and the `--dry-run` of `economic-read` and `ita-read`, pass with no prompt.
-  It drops comments, heredoc bodies and redirections, cuts the rest at shell separators and reads
-  `bash -c` scripts. After a launcher such as `uv run`, every later word may be the program, up to
-  a text program such as `echo` or `git`, so a rare false deny is possible. It catches mistakes,
-  not evasion: command substitutions, `eval`, a heredoc fed to a shell and Python that calls the
-  CLI pass unread.
-- `.claude/hooks/format_check.py` (PostToolUse, on Edit and Write) runs
-  `scripts/format_code.sh --check` on an edited Python file under `src/` or `tests/`. A failure
-  exits 2, so Claude reads the output; nothing changes on disk. It never fixes: `ruff check --fix`
-  would delete an import that one edit adds and the next edit uses. Such an import reports F401
-  until its use lands.
+To add new module to docs:
 
-Claude Code runs both with the first `python3` on PATH, which is 3.9 on macOS: keep them
-stdlib-only and 3.9-compatible. A payload that either hook cannot read passes. When the panel-read
-list or a never-rerun command changes, update `PANEL_READS` or the deny rules in the guard, and its
-tests in `tests/unit/test_claude_hooks.py`, which run both hooks as Claude Code does.
+1. Add markdown file in `docs/api/`
+2. Include mkdocstrings directive:
+
+```markdown
+# Module Name
+
+::: naics_embedder.module_name
+```
+
+## Common Pitfalls and Solutions
+
+### 1. Embeddings Not on Lorentz Manifold
+
+**Symptom:** Warning during training: `"Embeddings not on Lorentz manifold"`
+
+**Causes:**
+
+- Numerical instability in exponential map
+- Gradient explosion
+- Learning rate too high
+- Curvature out of safe range
+
+**Solutions:**
+
+```bash
+# Reduce learning rate
+uv run naics-embedder train training.learning_rate=1e-5
+
+# Increase gradient clipping
+uv run naics-embedder train training.trainer.gradient_clip_val=0.5
+
+# Enable mixed precision (if not already)
+uv run naics-embedder train training.trainer.precision="16-mixed"
+```
+
+**Debug:**
+
+```python
+from naics_embedder.utils.hyperbolic import validate_hyperbolic_embeddings
+
+is_valid = validate_hyperbolic_embeddings(embeddings, curvature=1.0, tolerance=1e-5)
+```
+
+### 2. Low Hierarchy Correlation
+
+**Symptom:** `hierarchy_corr` metric remains low (<0.3)
+
+**Causes:**
+
+- Insufficient training
+- Loss weights not balanced
+- Ground truth distances not informative
+- Curriculum not adapting properly
+
+**Solutions:**
+
+```bash
+# Investigate ground truth distances
+uv run naics-embedder tools investigate
+
+# Increase hierarchy loss weight
+uv run naics-embedder train loss.hierarchy_weight=0.5
+
+# Train longer
+uv run naics-embedder train training.trainer.max_epochs=30
+
+# Adjust curriculum settings
+uv run naics-embedder train curriculum.enabled=true
+```
+
+### 3. OOM (Out of Memory) Errors
+
+**Solutions:**
+
+```bash
+# Reduce batch size
+uv run naics-embedder train data_loader.batch_size=8
+
+# Increase gradient accumulation
+uv run naics-embedder train training.trainer.accumulate_grad_batches=4
+
+# Enable gradient checkpointing (if not already)
+uv run naics-embedder train model.use_gradient_checkpointing=true
+
+# Use mixed precision (if not already)
+uv run naics-embedder train training.trainer.precision="16-mixed"
+```
+
+**Hardware detection:**
+
+```python
+from naics_embedder.utils.training import detect_hardware, get_gpu_memory_info
+
+hw_info = detect_hardware()
+gpu_info = get_gpu_memory_info()
+print(f'Available GPU memory: {gpu_info["available_gb"]:.2f} GB')
+```
+
+### 4. Checkpoint Not Found
+
+**Symptom:** `FileNotFoundError: checkpoint not found`
+
+**Solutions:**
+
+```bash
+# Check checkpoint directory exists
+ls checkpoints/<experiment_name>/
+
+# Use checkpoint resolution
+uv run naics-embedder train --ckpt-path last  # Auto-resolves to latest
+
+# Use absolute path
+uv run naics-embedder train --ckpt-path /absolute/path/to/checkpoint.ckpt
+```
+
+**Programmatic resolution:**
+
+```python
+from naics_embedder.utils.training import resolve_checkpoint
+
+ckpt_path = resolve_checkpoint('last', 'checkpoints/my_experiment')
+```
+
+### 5. Validation Errors
+
+**Symptom:** Errors during data loading or config parsing
+
+**Solutions:**
+
+```python
+from naics_embedder.utils.validation import (
+    validate_data_paths,
+    validate_training_config,
+    require_valid_config
+)
+
+# Check data files
+result = validate_data_paths('data')
+if not result.is_valid:
+    print('Errors:', result.errors)
+    print('Warnings:', result.warnings)
+
+# Validate config
+result = validate_training_config(config)
+require_valid_config(result)  # Raises if invalid
+```
 
 ## Git Workflow
 
 ### Branch Naming
 
-Name a branch `claude/<descriptive-name>`. Desktop-app worktrees add a six-character hex suffix,
-for example `claude/naics-embedder-execution-f9a8b6`. Cut every branch from `origin/main` and
-land it by PR.
+Follow the pattern: `claude/<descriptive-name>-<session-id>`
+
+**Examples:**
+
+- `claude/update-claude-md-01FgsKX3pMhy1GMWM6ivoh4U`
+- `claude/add-graph-curriculum-ABC123XYZ`
 
 ### Commit Messages
 
-Use Conventional Commits, `type(scope): subject`. The types are `feat`, `fix`, `test`, `docs`,
-`chore`, `refactor` and `style`. The scope names the package or area:
+Use clear, descriptive commit messages:
 
 ```bash
-git commit -m 'feat(decision): refuse a relatedness table whose provenance names a judging input'
-git commit -m 'test(decision): pin that each judging family takes its own anchors'
-git commit -m 'docs(specs): complete plan 21, stamp Stage 6 and file three deferred items'
-git commit -m 'chore(specs): retire plan 21'
+# Good
+git commit -m "Add hierarchy preservation loss to training loop"
+git commit -m "Fix gradient flow issue in hyperbolic convolution"
+git commit -m "Implement 4-phase graph curriculum system"
+git commit -m "Update CLAUDE.md to reflect current codebase structure"
+
+# Bad
+git commit -m "fix bug"
+git commit -m "updates"
+git commit -m "yo brah!"
 ```
 
 ### Push Workflow
 
-Push only the named branch, with `git push -u origin <branch>`. Never push `main` or `refs/held/*`.
-The primary clone's local pre-push hook refuses held commits, a pinned manifest or `/Users/` path
-in the config files, and `conf/local.yaml`. Never bypass it with `--no-verify`.
+Always push to the designated Claude branch:
+
+```bash
+# Push with upstream tracking
+git push -u origin claude/update-claude-md-01FgsKX3pMhy1GMWM6ivoh4U
+
+# If push fails due to network, retry with exponential backoff
+# (2s, 4s, 8s, 16s - up to 4 retries)
+```
 
 ## File Modification Guidelines
 
-Prefer editing an existing module when it owns the behavior. Create a module for a distinct
-responsibility, with tests at its interface. Configuration belongs in `conf/config.yaml` and
-`utils/config.py`; panels use `conf/data/`, and HGCN uses `conf/graph.yaml`. This machine's two
-supervision manifests go in the gitignored `conf/local.yaml`, never in tracked YAML.
+### When to Edit vs. Create
 
-Keep model changes in the shared encoder/head/objective, epoch orchestration in `naics_model.py`,
-monitor/cache in `monitor.py`, and campaign preflight in `checkpoint_runner.py`. Health artifacts
-belong in `epoch_summary.py`; radius verification belongs in `radius_report.py`. CLI commands
-call those interfaces rather than duplicating their contracts.
+**ALWAYS prefer editing** existing files over creating new ones:
 
-## Checklist for AI Assistants
+- Modifying loss functions → Edit `text_model/loss.py`
+- Adding CLI command → Edit `cli/commands/*.py`
+- Adjusting config → Edit `conf/config.yaml`
+- Adding utilities → Edit appropriate `utils/*.py`
 
-- Explore requirements and constraints before nontrivial changes.
-- Follow the written plan in order and surface deviations.
-- Write failing behavior tests before library/pipeline changes; reproduce before debugging.
-- Use fixture bundles and `tmp_path`, with no real panel reads for code verification.
-- Follow Python single-quote, YAPF and semantic-divider conventions.
-- Run relevant tests, full suite, Ruff and the read-only full style gate.
-- Build rendered docs with strict MkDocs and verify changed links/anchors.
-- Report actual output and material limitations, not inferred success.
-- Update API pages and operator examples when interfaces change.
+**ONLY create new files** when:
 
-## Architecture Decisions
+- Adding entirely new module (e.g., new model architecture)
+- Adding new data preprocessing script
+- Creating new test file
+- Adding new documentation page
 
-Functional mixins keep loss balancing, logging and optimization distinct; epoch orchestration
-stays in the model. The shared backbone and projection make code fields and queries one space.
-The two-stream epoch covers every query and code once while a detached code cache bounds work.
-The monitor separates held-out task quality from training health and structural diagnostics.
-HGCN's graph curriculum remains separate from the text objective.
+### Key Files to Edit
 
-The polar distance serves stable float32 text training, while Lorentz/manifold utilities serve
-export, panel reads and graph callers. Pydantic validates readable YAML configs and rejects
-retired settings. The checkpoint objective contract prevents old states from entering a new
-objective through accidental keyword or weights migration.
+**Configuration:**
+
+- `conf/config.yaml` - Base training configuration
+- `conf/data/*.yaml` - Data generation configs
+- `conf/data_loader/tokenization.yaml` - Tokenization config
+
+**Model Architecture:**
+
+- `text_model/encoder.py` - Multi-channel encoder
+- `text_model/moe.py` - Mixture-of-Experts
+- `text_model/loss.py` - Loss functions
+- `graph_model/hgcn.py` - Hyperbolic GCN
+- `graph_model/curriculum/*.py` - Graph curriculum system
+
+**Training:**
+
+- `text_model/naics_model.py` - Main PyTorch Lightning module (2,030 lines)
+- `cli/commands/training.py` - Training CLI commands (661 lines)
+
+**Data:**
+
+- `data/*.py` - Data preprocessing scripts
+
+**Utils:**
+
+- `utils/config.py` - Configuration models (1,042 lines)
+- `utils/training.py` - Training utilities
+- `utils/validation.py` - Validation system
+- `utils/hyperbolic.py` - Hyperbolic manifold utilities
+
+## Summary Checklist for AI Assistants
+
+When working on this codebase:
+
+- [ ] Use `uv run` for all CLI commands
+- [ ] Follow single-quote Python style (`'` not `"`)
+- [ ] Keep line length ≤ 100 characters
+- [ ] Use semantic section dividers in Python files
+- [ ] Add type hints to function signatures
+- [ ] Use `logging` instead of `print`
+- [ ] Write unit tests for new functionality in `tests/unit/`
+- [ ] Run tests before committing: `uv run pytest`
+- [ ] Format code: `./scripts/format_code.sh` or manually with yapf/ruff
+- [ ] Test changes with a quick training run: `uv run naics-embedder train training.trainer.max_epochs=2`
+- [ ] Check hyperbolic validity when modifying geometry code
+- [ ] Use validation utilities to check data and config
+- [ ] Update configuration files (not hardcoded values) for hyperparameters
+- [ ] Commit with descriptive messages (not "fix bug" or "yo brah!")
+- [ ] Push to the designated Claude branch with `-u origin <branch-name>`
+- [ ] Update documentation if adding new features or changing APIs
+
+## Architecture Decision Records
+
+### Why Mixin-Based Model Architecture?
+
+The `NAICSContrastiveModel` uses **functional mixins** rather than a monolithic class:
+
+- **Separation of concerns** - Each mixin handles one aspect (loss, logging, validation, etc.)
+- **Testability** - Individual mixins can be unit tested in isolation
+- **Maintainability** - Changes to logging don't risk breaking loss computation
+- **Readability** - Smaller, focused files instead of one 2000+ line file
+
+### Why Two Hyperbolic Implementations?
+
+- **`text_model/hyperbolic.py`** - Low-level operations used during text model training
+- **`utils/hyperbolic.py`** - High-level abstraction for general use, validation, curvature
+  management
+
+This separation allows the text model to use optimized operations while providing a clean
+interface for other components.
+
+### Why torch.compile?
+
+- **Kernel fusion** - Multiple element-wise ops fused into single GPU kernel
+- **Reduced memory bandwidth** - Fewer intermediate tensors
+- **Automatic optimization** - PyTorch's inductor backend handles low-level tuning
+- **Conditional** - Falls back gracefully on PyTorch <2.0 or when disabled
+
+### Why Pydantic + YAML (not pure Hydra)?
+
+- **Pydantic** provides strong type validation and IDE support
+- **YAML files** provide human-readable configuration
+- **Best of both worlds:** Type safety + flexibility
+
+### Why Two Curriculum Systems?
+
+- **Text Model (SADC):** Optimized for contrastive learning on text embeddings
+- **Graph Model (4-phase):** Optimized for graph convolutions with explicit phase transitions
+
+Different training dynamics require different curriculum strategies.
 
 ## Additional Resources
 
-- [README](README.md): system architecture and onboarding.
-- [Quickstart](docs/quickstart.md) and [CLI usage](docs/usage.md): operator commands.
-- [Text training](docs/text_training.md): objective, epoch, monitor and campaign.
-- [HGCN training](docs/hgcn_training.md): graph refinement.
-- [Test suite](tests/README.md): fixtures, coverage and test contracts.
-- [Documentation](https://lowmason.github.io/naics-embedder/): rendered guides and API references.
-- Repository and issues: <https://github.com/lowmason/naics-embedder>.
+- **README.md:** High-level architecture overview
+- **docs/quickstart.md:** Quick start guide
+- **docs/usage.md:** Complete CLI command reference
+- **docs/text_training.md:** Detailed text model training guide
+- **docs/hgcn_training.md:** HGCN refinement guide
+- **docs/benchmarks.md:** Performance benchmarks
+- **API Docs:** <https://lowmason.github.io/naics-embedder/> (27 auto-generated pages)
+- **Reports:** See `reports/` for generated analysis (SADC, HGCN curriculum, etc.)
+
+## Contact and Support
+
+- **Repository:** <https://github.com/lowmason/naics-embedder>
+- **Author:** Lowell Mason
+- **Issues:** Report bugs or request features via GitHub Issues
+- **Documentation:** <https://lowmason.github.io/naics-embedder/>

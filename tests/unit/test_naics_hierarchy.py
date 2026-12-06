@@ -8,18 +8,10 @@ deduplication, conflict handling, and caching behavior.
 
 from pathlib import Path
 
-import numpy as np
 import polars as pl
 import pytest
 
-from naics_embedder.utils.naics_hierarchy import (
-    HierarchyIntegrityError,
-    NaicsHierarchy,
-    code_lineage,
-    load_naics_hierarchy,
-    tree_distance_matrix,
-    unary_pairs,
-)
+from naics_embedder.utils.naics_hierarchy import NaicsHierarchy, load_naics_hierarchy
 
 # -------------------------------------------------------------------------------------------------
 # Fixtures
@@ -43,12 +35,12 @@ def simple_hierarchy(simple_parent_child_pairs):
 
 @pytest.fixture
 def relations_parquet_with_relation_id(tmp_path):
-    '''Create relations parquet with relation_id column; its non-child rows come first.'''
+    '''Create relations parquet with relation_id column.'''
     df = pl.DataFrame(
         {
-            'code_i': ['111', '11', '11', '11', '111', '111', '112'],
-            'code_j': ['112', '1111', '111', '112', '1111', '1112', '1121'],
-            'relation_id': [2, 3, 1, 1, 1, 1, 1],  # Only 1 = child
+            'code_i': ['11', '11', '111', '111', '112', '11', '111'],
+            'code_j': ['111', '112', '1111', '1112', '1121', '113', '114'],
+            'relation_id': [1, 1, 1, 1, 1, 2, 3],  # Only 1 = child
         }
     )
     path = tmp_path / 'relations_with_id.parquet'
@@ -66,20 +58,6 @@ def relations_parquet_with_relation_name(tmp_path):
         }
     )
     path = tmp_path / 'relations_with_name.parquet'
-    df.write_parquet(path)
-    return path
-
-@pytest.fixture
-def legacy_relations_parquet(tmp_path):
-    '''Legacy-format relations: the (711, 7113) child pair is labeled excluded (relation_id 0).'''
-    df = pl.DataFrame(
-        {
-            'code_i': ['71', '711', '711', '7111'],
-            'code_j': ['711', '7111', '7113', '7113'],
-            'relation_id': [1, 1, 0, 2],
-        }
-    )
-    path = tmp_path / 'legacy_relations.parquet'
     df.write_parquet(path)
     return path
 
@@ -212,10 +190,9 @@ class TestFromRelationsParquet:
         '''Test that non-child relations are filtered out.'''
         hierarchy = NaicsHierarchy.from_relations_parquet(relations_parquet_with_relation_id)
 
-        # The sibling (111, 112) and grandchild (11, 1111) rows come first, so reading them as
-        # child links would claim 112 and 1111 before their true parents
-        assert hierarchy.get_parent('112') == '11'
-        assert hierarchy.get_parent('1111') == '111'
+        # Codes 113 and 114 have relation_id != 1, so should not be in hierarchy
+        assert hierarchy.get_parent('113') is None
+        assert hierarchy.get_parent('114') is None
 
     def test_from_relations_parquet_schema_validation_missing_code_i(self, tmp_path):
         '''Test error handling for missing code_i column.'''
@@ -259,11 +236,6 @@ class TestFromRelationsParquet:
 
         with pytest.raises(FileNotFoundError, match='not found'):
             NaicsHierarchy.from_relations_parquet(path)
-
-    def test_from_relations_parquet_rejects_a_missing_parent_link(self, legacy_relations_parquet):
-        '''The legacy format labels (711, 7113) excluded, so the child link never loads.'''
-        with pytest.raises(HierarchyIntegrityError, match='711->7113'):
-            NaicsHierarchy.from_relations_parquet(legacy_relations_parquet)
 
 # -------------------------------------------------------------------------------------------------
 # Tests for get_parent()
@@ -444,20 +416,6 @@ class TestOrphanNodes:
         assert hierarchy.get_children('root') == ['child']
         assert hierarchy.get_children('child') == []
 
-    def test_missing_parent_links_join_present_codes_the_hierarchy_leaves_unlinked(self):
-        '''711 and 7113 are both present but unlinked; 111111's parent is absent, so it is a root.'''
-        hierarchy = NaicsHierarchy([('71', '711'), ('711', '7111')])
-
-        missing = hierarchy.missing_parent_links(['71', '711', '7111', '7113', '111111'])
-
-        assert missing == [('711', '7113')]
-
-    def test_missing_parent_links_key_combined_sectors_by_their_first_code(self):
-        '''Subsector 321 sits in sector 31-33, keyed 31, so the 31 -> 321 link is required.'''
-        hierarchy = NaicsHierarchy([('31', '311')])
-
-        assert hierarchy.missing_parent_links(['31', '311', '321']) == [('31', '321')]
-
 # -------------------------------------------------------------------------------------------------
 # Tests for load_naics_hierarchy() with caching
 # -------------------------------------------------------------------------------------------------
@@ -604,63 +562,3 @@ class TestEdgeCases:
 
         assert hierarchy.get_parent('111') == '11-13'
         assert hierarchy.get_parent('441') == '44-45'
-
-# -------------------------------------------------------------------------------------------------
-# D* and unary pairs (Req 7, Req 9)
-# -------------------------------------------------------------------------------------------------
-
-# Two sectors: 11, and the combined 31-33 keyed by 31. 11121 and 31111 each have one six-digit
-# child; 11111 and 32111 have two.
-TREE_CODES = (
-    '11', '111', '1111', '11111', '111111', '111112', '1112', '11121', '111211', '31', '311',
-    '3111', '31111', '311111', '321', '3211', '32111', '321111', '321112'
-)
-
-def _row(code):
-    return TREE_CODES.index(code)
-
-def test_code_lineage_runs_from_the_sector_and_joins_combined_sectors():
-    assert code_lineage('321111') == ('31', '321', '3211', '32111', '321111')
-    assert code_lineage('11') == ('11', )
-
-def test_d_star_runs_through_the_lowest_common_ancestor():
-    d = tree_distance_matrix(TREE_CODES)
-
-    assert d[_row('111111'), _row('111112')] == 2  # siblings, through 11111
-    assert d[_row('11111'), _row('111111')] == 1  # parent and child: no half-step
-    assert d[_row('1111'), _row('111111')] == 2  # grandparent
-    assert d[_row('111111'), _row('111211')] == 6  # through 111
-    assert d[_row('311111'), _row('321111')] == 8  # 31-33 is one sector
-    assert d.dtype == np.int64
-    assert not np.diagonal(d).any()
-    assert np.array_equal(d, d.T)
-
-def test_across_sectors_d_star_is_both_levels_less_two():
-    d = tree_distance_matrix(TREE_CODES)
-
-    for i, code_a in enumerate(TREE_CODES):
-        for j, code_b in enumerate(TREE_CODES):
-            if code_a[:2] == '11' and code_b[:2] != '11':
-                assert d[i, j] == len(code_a) + len(code_b) - 2
-    assert d[_row('11'), _row('31')] == 2  # two sectors are siblings under the virtual root
-
-def test_d_star_needs_only_the_code_strings():
-    # No ancestor of these codes is present
-    assert tree_distance_matrix(['111111', '111112', '222222']).tolist() == [
-        [0, 2, 10],
-        [2, 0, 10],
-        [10, 10, 0],
-    ]
-    assert tree_distance_matrix([]).shape == (0, 0)
-
-def test_d_star_satisfies_the_triangle_inequality():
-    d = tree_distance_matrix(TREE_CODES)
-
-    # d[i, k] <= d[i, j] + d[j, k] for every ordered triple
-    assert not (d[:, None, :] > d[:, :, None] + d[None, :, :]).any()
-
-def test_unary_pairs_are_five_digit_codes_with_one_six_digit_child():
-    assert unary_pairs(TREE_CODES) == [('11121', '111211'), ('31111', '311111')]
-
-def test_a_four_digit_code_with_one_child_forms_no_unary_pair():
-    assert unary_pairs(['1111', '11111', '111111', '111112']) == []

@@ -2,20 +2,12 @@
 # Imports and settings
 # -------------------------------------------------------------------------------------------------
 
-import ast
 import logging
-import math
-import os
-from enum import Enum
-from fractions import Fraction
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Type, TypeVar, Union
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-
-from naics_embedder.supervision.schema import CONTRACT_VERSION
-from naics_embedder.utils.input_window import check_window, trained_window
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 logger = logging.getLogger(__name__)
 
@@ -74,168 +66,18 @@ def load_config(config_class: Type[T], yaml_path: Union[str, Path]) -> T:
     return config_class(**data)
 
 # -------------------------------------------------------------------------------------------------
-# This machine's paths: the gitignored conf/local.yaml
-# -------------------------------------------------------------------------------------------------
-
-# Under the checkout root. Gitignored, so it never reaches a commit or a remote instance.
-LOCAL_CONFIG = 'conf/local.yaml'
-# 'off' reads no override; any other value names the file to read instead, relative to the root
-LOCAL_CONFIG_ENV = 'NAICS_EMBEDDER_LOCAL_CONFIG'
-# The only keys it may set. Each section is the stem of the tracked file it overrides
-# (conf/<section>.yaml). Any other key would be a setting the Mac records and an instance never sees.
-LOCAL_CONFIG_KEYS = ('config.supervision.manifest_path', 'graph.supervision_manifest_path')
-
-C = TypeVar('C', 'Config', 'GraphConfig')
-
-class LocalConfig(BaseModel):
-    '''What ``conf/local.yaml`` sets, by dotted key, and the file as named (None when unread).'''
-
-    model_config = ConfigDict(frozen=True)
-
-    source: Optional[str] = None
-    values: Dict[str, str] = Field(default_factory=dict)
-
-def _flatten(data: Dict[Any, Any], prefix: str = '') -> Dict[str, Any]:
-    '''Every leaf of a nested mapping by dotted key; an empty mapping sets nothing.'''
-
-    flat: Dict[str, Any] = {}
-    for key, value in data.items():
-        name = f'{prefix}{key}'
-        if isinstance(value, dict):
-            flat.update(_flatten(value, name + '.'))
-        else:
-            flat[name] = value
-    return flat
-
-def _under_data(source: str, key: str, value: Any) -> str:
-    '''
-    ``value`` unchanged if it is a repo-relative path under ``data/``, in the normal form
-    ``data supervision`` prints (no ``./``, ``//`` or ``/./``), so recorded strings stay identical.
-    '''
-
-    valid = False
-    if isinstance(value, str):
-        path = PurePosixPath(value)
-        # Normal form also rules out an absolute path, whose first part is '/', not 'data'
-        valid = path.as_posix() == value and path.parts[:1] == ('data', )
-        valid = valid and len(path.parts) > 1 and '..' not in path.parts and '\\' not in value
-    if not valid:
-        raise ValueError(
-            f'{source}: {key} must be a repo-relative path under data/, as `naics-embedder data '
-            f'supervision` prints it, not {value!r}'
-        )
-    return value
-
-def read_local_config(root: Union[str, Path] = '.') -> LocalConfig:
-    '''
-    The supervision manifests this machine's ``conf/local.yaml`` sets.
-
-    ``NAICS_EMBEDDER_LOCAL_CONFIG=off`` reads nothing. Any other value names the file to read in
-    its place, relative to ``root``, and that file must exist. Unset, ``<root>/conf/local.yaml`` is
-    read if it exists. The file may set only ``LOCAL_CONFIG_KEYS``, each a repo-relative path under
-    ``data/``. A remote launch then names the same manifest string the Mac recorded.
-
-    Args:
-        root: The checkout root: the working directory for a command, the workflow root for remote.
-
-    Returns:
-        The values set, by dotted key. Empty when the override is off or absent.
-
-    Raises:
-        FileNotFoundError: If ``NAICS_EMBEDDER_LOCAL_CONFIG`` names a missing file.
-        ValueError: If the file is not YAML, sets any other key, or sets a manifest outside
-            ``data/`` or not in normal form.
-    '''
-
-    named = os.environ.get(LOCAL_CONFIG_ENV, '')
-    if named == 'off':
-        return LocalConfig()
-    source = named or LOCAL_CONFIG
-    path = Path(source).expanduser()
-    if not path.is_absolute():
-        path = Path(root) / path
-    if not path.is_file():
-        if named:
-            raise FileNotFoundError(f'{LOCAL_CONFIG_ENV} names a missing file: {named}')
-        return LocalConfig()
-
-    try:
-        data = yaml.safe_load(path.read_text())
-    except yaml.YAMLError as error:
-        raise ValueError(f'{source} is not valid YAML: {error}') from error
-    allowed = ' and '.join(LOCAL_CONFIG_KEYS)
-    if data is None:
-        data = {}
-    if not isinstance(data, dict):
-        raise ValueError(f'{source} may set only {allowed}, in a YAML mapping')
-    values = _flatten(data)
-    others = sorted(set(values) - set(LOCAL_CONFIG_KEYS))
-    if others:
-        raise ValueError(
-            f'{source} may set only {allowed}, not {", ".join(others)}: every other setting '
-            'belongs in the tracked config, which a remote run reads too'
-        )
-    return LocalConfig(
-        source=source,
-        values={
-            key: _under_data(source, key, value)
-            for key, value in values.items()
-        },
-    )
-
-def apply_local_config(
-    cfg: C, root: Union[str, Path] = '.', *, local: Optional[LocalConfig] = None
-) -> C:
-    '''
-    ``cfg`` with the supervision manifest ``conf/local.yaml`` sets for it, if any.
-
-    Entry points apply it after the tracked YAML and before command-line overrides. Library and
-    test callers that load a YAML themselves read that file alone. Only the graph manifest joins a
-    graph config's explicitly set fields: ``resolve_graph_config`` checks the explicit legacy
-    paths against the bundle, so the config is never rebuilt from a dump.
-
-    Args:
-        cfg: A text ``Config`` or a ``GraphConfig``, as loaded from its tracked YAML.
-        root: The checkout root, as for ``read_local_config``.
-        local: The override already read, if the caller has it; otherwise it is read here.
-
-    Returns:
-        ``cfg`` itself when the override sets nothing for it, otherwise a copy.
-
-    Raises:
-        TypeError: If ``cfg`` is neither config.
-        FileNotFoundError: As ``read_local_config``.
-        ValueError: As ``read_local_config``.
-    '''
-
-    if not isinstance(cfg, (Config, GraphConfig)):
-        raise TypeError(f'conf/local.yaml overrides Config or GraphConfig, not {type(cfg)}')
-    local = read_local_config(root) if local is None else local
-    if isinstance(cfg, GraphConfig):
-        value = local.values.get('graph.supervision_manifest_path')
-        if value is None:
-            return cfg
-        logger.info(f'{local.source} sets supervision_manifest_path: {value}')
-        return cfg.model_copy(update={'supervision_manifest_path': value})
-    value = local.values.get('config.supervision.manifest_path')
-    if value is None:
-        return cfg
-    logger.info(f'{local.source} sets supervision.manifest_path: {value}')
-    return cfg.override({'supervision.manifest_path': value})
-
-# -------------------------------------------------------------------------------------------------
 # Directory Configuration
 # -------------------------------------------------------------------------------------------------
 
 class DirConfig(BaseModel):
     '''File system directory configuration.'''
 
-    model_config = ConfigDict(extra='forbid')
-
     checkpoint_dir: str = Field(
         default='./checkpoints', description='Directory for model checkpoints'
     )
+    conf_dir: str = Field(default='./conf', description='Directory for config files')
     data_dir: str = Field(default='./data', description='Directory containing data files')
+    docs_dir: str = Field(default='./docs', description='Directory containing data files')
     log_dir: str = Field(default='./logs', description='Directory for logs')
     output_dir: str = Field(default='./outputs', description='Directory for training outputs')
 
@@ -246,32 +88,9 @@ class DirConfig(BaseModel):
 class DownloadConfig(BaseModel):
     '''Configuration for downloading and preprocessing NAICS data.'''
 
-    model_config = ConfigDict(extra='forbid')
-
     output_parquet: str = Field(
         default='./data/naics_descriptions.parquet',
         description='Output path for processed descriptions',
-    )
-    index_roles_parquet: str = Field(
-        default='./data/naics_index_roles.parquet',
-        description='Output path for every index entry with its text and role',
-    )
-    redirections_parquet: str = Field(
-        default='./data/naics_redirections.parquet',
-        description='Output path for the redirection table: every cross-reference once (Req 8)',
-    )
-    index_roles_csv: str = Field(
-        default='./conf/data/index_roles.csv',
-        description='The frozen index-entry role table (entry_id, code, role) to apply',
-    )
-    index_sha256: str = Field(
-        default='6506b37b9546dd9cec1f8b79e0b38b68e547a5cce5fd6f8332d35024dbd6cd63',
-        pattern=r'^[0-9a-f]{64}$',
-        description='SHA-256 of the index file whose row positions the role table is keyed to',
-    )
-    source_dir: Optional[str] = Field(
-        default=None,
-        description='Read the source files from this directory, by URL file name, not the web',
     )
 
     # URLs for data sources
@@ -366,12 +185,12 @@ class DownloadConfig(BaseModel):
         description='Column renames for exclusions',
     )
 
-    @field_validator('output_parquet', 'index_roles_parquet', 'redirections_parquet')
+    @field_validator('output_parquet')
     @classmethod
     def validate_output_parquet(cls, value: str) -> str:
         path = Path(value)
         if path.suffix.lower() != '.parquet':
-            raise ValueError('output paths must point to a .parquet file')
+            raise ValueError('output_parquet must point to a .parquet file')
         return value
 
     @classmethod
@@ -391,10 +210,59 @@ class DownloadConfig(BaseModel):
 
         return cls(**data)
 
+class RelationsConfig(BaseModel):
+    '''Configuration for computing pairwise relations.'''
+
+    input_parquet: str = Field(
+        default='./data/naics_descriptions.parquet', description='Input descriptions parquet file'
+    )
+    output_parquet: str = Field(
+        default='./data/naics_relations.parquet', description='Output relations parquet file'
+    )
+    relation_matrix_parquet: str = Field(
+        default='./data/naics_relation_matrix.parquet',
+        description='Output relation matrix parquet file',
+    )
+
+    relation_id: Dict[str, int] = Field(
+        default={
+            'child': 1,
+            'sibling': 2,
+            'grandchild': 3,
+            'great-grandchild': 4,
+            'nephew/niece': 5,
+            'great-great-grandchild': 6,
+            'cousin': 7,
+            'grand-nephew/niece': 8,
+            'grand-grand-nephew/niece': 9,
+            'cousin_1_times_removed': 10,
+            'second_cousin': 11,
+            'cousin_2_times_removed': 12,
+            'second_cousin_1_times_removed': 13,
+            'third_cousin': 14,
+        },
+        description='Mapping of relation names to IDs',
+    )
+
+    @classmethod
+    def from_yaml(cls, yaml_path: str) -> 'RelationsConfig':
+        '''Load configuration from YAML file.'''
+
+        yaml_file = Path(yaml_path)
+        if not yaml_file.exists():
+            logger.warning(f'Config file not found: {yaml_path}, using defaults')
+            return cls()
+
+        with open(yaml_file, 'r') as f:
+            data = yaml.safe_load(f)
+
+        if data is None:
+            data = {}
+
+        return cls(**data)
+
 class DistancesConfig(BaseModel):
     '''Configuration for computing pairwise distances.'''
-
-    model_config = ConfigDict(extra='forbid')
 
     input_parquet: str = Field(
         default='./data/naics_descriptions.parquet', description='Input descriptions parquet file'
@@ -424,266 +292,54 @@ class DistancesConfig(BaseModel):
 
         return cls(**data)
 
-class SupervisionBuildConfig(BaseModel):
-    '''Inputs and parameters for building one immutable Stage-3 supervision bundle.'''
+class TripletsConfig(BaseModel):
+    '''Configuration for generating training triplets.'''
 
-    model_config = ConfigDict(extra='forbid')
-
-    descriptions_parquet: str = './data/naics_descriptions.parquet'
-    index_roles_parquet: str = Field(
-        default='./data/naics_index_roles.parquet',
-        description='The index_roles member: index entries and roles from `data preprocess`',
+    descriptions_parquet: str = Field(
+        default='./data/naics_descriptions.parquet', description='Input descriptions parquet file'
     )
-    redirections_parquet: str = Field(
-        default='./data/naics_redirections.parquet',
-        description='The redirections member: the redirection table from `data preprocess`',
+    distances_parquet: str = Field(
+        default='./data/naics_distances.parquet', description='Input distances parquet file'
     )
-    backbone: str = Field(
-        default='sentence-transformers/all-MiniLM-L6-v2',
-        description="The arm's backbone (model.base_model_name); the manifest records its window",
+    relations_parquet: str = Field(
+        default='./data/naics_relations.parquet', description='Input relations parquet file'
     )
-    output_root: str = './data/supervision/stage3-supervision-v2'
-    contract_version: Literal['stage3-supervision-v2'] = CONTRACT_VERSION
-    naics_vintage: int = 2022
-    relation_id: Dict[str, int] = Field(
-        default_factory=lambda: {
-            'child': 1,
-            'sibling': 2,
-            'grandchild': 3,
-            'great-grandchild': 4,
-            'nephew/niece': 5,
-            'great-great-grandchild': 6,
-            'cousin': 7,
-            'grand-nephew/niece': 8,
-            'grand-grand-nephew/niece': 9,
-            'cousin_1_times_removed': 10,
-            'second_cousin': 11,
-            'cousin_2_times_removed': 12,
-            'second_cousin_1_times_removed': 13,
-            'third_cousin': 14,
-            'cross_sector': 99,
-        }
+    output_parquet: str = Field(
+        default='./data/naics_training_pairs', description='Output directory for training pairs'
     )
 
-    @field_validator('backbone')
     @classmethod
-    def has_a_recorded_window(cls, value: str) -> str:
-        '''Refuse a backbone whose trained input window is not recorded (Req 9).'''
+    def from_yaml(cls, yaml_path: str) -> 'TripletsConfig':
+        '''Load configuration from YAML file.'''
 
-        trained_window(value)
-        return value
+        yaml_file = Path(yaml_path)
+        if not yaml_file.exists():
+            logger.warning(f'Config file not found: {yaml_path}, using defaults')
+            return cls()
 
-class OutcomePanelConfig(BaseModel):
-    '''How the outcome panel's index-entry roles are drawn (roadmap D4), and its selection log.'''
+        with open(yaml_file, 'r') as f:
+            data = yaml.safe_load(f)
 
-    model_config = ConfigDict(extra='forbid')
+        if data is None:
+            data = {}
 
-    provenance_json: str = Field(
-        default='./conf/data/index_roles_provenance.json',
-        description='Where `data roles` records how the role table was drawn',
+        return cls(**data)
+
+class DataConfig(BaseModel):
+    '''Data configuration.'''
+
+    download: DownloadConfig = Field(
+        default_factory=DownloadConfig, description='Download configuration'
     )
-    seed: int = Field(default=20260924, description='Base seed; each code draws with (seed, code)')
-    fractions: Dict[str, float] = Field(
-        default_factory=lambda: {
-            'examples': 0.30,
-            'training': 0.35,
-            'validation': 0.20,
-            'test': 0.15,
-        },
-        description="Target share of each code's index entries per role",
+    relations: RelationsConfig = Field(
+        default_factory=RelationsConfig, description='Relations configuration'
     )
-    examples_floor: int = Field(
-        default=1,
-        ge=0,
-        description=(
-            'Minimum examples-channel entries for a code with entries; frozen with the committed '
-            'table, since only the draw reads it'
-        ),
+    distances: DistancesConfig = Field(
+        default_factory=DistancesConfig, description='Distances configuration'
     )
-    near_duplicate_min_jaccard: float = Field(
-        default=0.9,
-        gt=0.0,
-        le=1.0,
-        description=(
-            'Character-trigram Jaccard similarity at which two texts are near-duplicates; frozen '
-            'with the committed table, since only the draw reads it'
-        ),
+    triplets: TripletsConfig = Field(
+        default_factory=TripletsConfig, description='Triplets configuration'
     )
-    selection_log: str = Field(
-        default='./logs/selection_log.jsonl',
-        description='Append-only log of every panel read and test-split opening',
-    )
-
-    @field_validator('fractions')
-    @classmethod
-    def validate_fractions(cls, value: Dict[str, float]) -> Dict[str, float]:
-        roles = {'examples', 'training', 'validation', 'test'}
-        if set(value) != roles:
-            raise ValueError(f'fractions must name exactly {sorted(roles)}')
-        if any(share < 0 for share in value.values()):
-            raise ValueError('fractions must be non-negative')
-        if sum(Fraction(str(share)) for share in value.values()) != 1:
-            raise ValueError('fractions must sum to 1')
-        return value
-
-# Stage 1's finding (specs/findings/employment-statistics-coverage.md, Sources)
-QCEW_SLICE_SHA256 = {
-    '2022_US000_annual.csv': 'c45cbb64a1b1eef16bfd743510d9d02792ccad82f60e9df202c5daa3e8c5cc18',
-    '2023_US000_annual.csv': 'fe9ffe874f6e657f6bb1558971965ce6acc015ace45d831ed32c90d97097aee9',
-    '2024_US000_annual.csv': '48db086828a01798731242c6d3d4957f80f941afe75463a1ff7d43de774bea46',
-    '2025_US000_annual.csv': '0b5528f70d66a84ff9729691f365c667a09f854f0af3d841bdd660ef3cb01811',
-}
-RIDGE_ALPHAS = [
-    0.001, 0.0032, 0.01, 0.032, 0.1, 0.32, 1.0, 3.2, 10.0, 32.0, 100.0, 320.0, 1000.0, 3200.0,
-    10000.0, 32000.0, 100000.0
-]
-
-class TextOnlyConfig(BaseModel):
-    '''The regressor panel's text-only comparator (roadmap D9): the arm's backbone, frozen.'''
-
-    model_config = ConfigDict(extra='forbid')
-
-    backbone: str = Field(
-        default='sentence-transformers/all-MiniLM-L6-v2',
-        description="The arm's backbone (model.base_model_name), read from the local cache",
-    )
-    max_length: int = Field(
-        default=128,
-        ge=1,
-        description="Tokens kept per channel text: the arm's data_loader max_length",
-    )
-    batch_size: int = Field(default=32, ge=1, description='Texts per forward pass')
-
-    @model_validator(mode='after')
-    def fit_the_trained_window(self) -> 'TextOnlyConfig':
-        '''Refuse a max_length beyond the backbone's trained window (Req 9).'''
-
-        check_window(self.backbone, self.max_length)
-        return self
-
-class RegressorBranchRecord(BaseModel):
-    '''
-    The Req 2 branch Stage 1's finding dictates: its decision block and section 4's excluded
-    codes (specs/findings/employment-statistics-coverage.md).
-    '''
-
-    model_config = ConfigDict(extra='forbid')
-
-    branch: Literal['A', 'B', 'C']
-    source: str
-    reference_years: List[int]
-    ownership: str
-    grain: str
-    population_seen: int
-    population_heldout: int
-    time_respecting_outcome: bool
-    seen_regime: bool
-    excluded_codes: List[str]
-
-class RegressorPanelConfig(BaseModel):
-    '''The regressor panel (roadmap Stage 3): QCEW inputs, held-out draw, fitting and the log.'''
-
-    model_config = ConfigDict(extra='forbid')
-
-    qcew_dir: str = Field(
-        default='~/Downloads/Data/QCEW',
-        description='Directory holding the QCEW national slices (outside the repo)',
-    )
-    qcew_sha256: Dict[str, str] = Field(
-        default_factory=lambda: dict(QCEW_SLICE_SHA256),
-        description="Each national slice's sha256, from Stage 1's finding",
-    )
-    codebook_codes_sha256: str = Field(
-        default='9b646af189dbc46870861367e7cd399d2328972754dbf1abb30ca5a864f2481a',
-        description="SHA-256 of the codebook's codes, sorted, one per line",
-    )
-    outcome: Literal['level', 'growth'] = Field(
-        default='level',
-        description="Each row's outcome (Req 21): next-year log employment, or its log growth",
-    )
-    heldout_groups_csv: str = Field(
-        default='./conf/data/regressor_heldout_groups.csv',
-        description='The committed held-out four-digit groups (data regressor-groups)',
-    )
-    heldout_groups_sha256: str = Field(
-        default='deddfd4c395ca2ea8164e4425a4fdfff4e564360d20467d5a76163504cbb8ac4',
-        description="The committed draw's fingerprint; the panel reads no other held-out groups",
-    )
-    provenance_json: str = Field(
-        default='./conf/data/regressor_heldout_groups_provenance.json',
-        description='Where data regressor-groups records how the groups were drawn',
-    )
-    seed: int = Field(default=20260924, description='Base seed of the held-out draw')
-    heldout_fraction: float = Field(
-        default=0.2, gt=0.0, lt=1.0, description="Share of each sector's groups held out"
-    )
-    alphas: List[float] = Field(
-        default_factory=lambda: list(RIDGE_ALPHAS), description='Ridge penalties, ascending'
-    )
-    folds: int = Field(default=5, ge=2, description='Grouped validation folds per repeat')
-    repeats: int = Field(default=5, ge=1, description='Validation repeats')
-    inner_folds: int = Field(default=5, ge=2, description='Grouped tuning folds (held-out regime)')
-    fold_seed: int = Field(default=20260924, description='Base seed of every fold assignment')
-    min_groups: int = Field(
-        default=10, ge=2, description='Fewest remainder groups a regime needs at a level'
-    )
-    text_only: TextOnlyConfig = Field(default_factory=TextOnlyConfig)
-    selection_log: str = Field(
-        default='./logs/selection_log.jsonl',
-        description='Append-only log of every panel read and outer-set opening',
-    )
-    branch_record: Optional[RegressorBranchRecord] = Field(
-        default=None, description="The Req 2 branch of Stage 1's finding; required to run"
-    )
-
-class DecisionConfig(BaseModel):
-    '''
-    Req 5's decision procedure (roadmap Stage 4): the paired bootstrap and the seed floor, and the
-    economic decision's relative margin (Req 24).
-    '''
-
-    model_config = ConfigDict(extra='forbid')
-
-    replicates: int = Field(
-        default=10000, ge=1000, description='Paired two-stage bootstrap replicates per panel'
-    )
-    bootstrap_seed: int = Field(
-        default=20260924, description='Base seed of every unit and seed draw'
-    )
-    min_seeds: int = Field(default=5, ge=5, description='Req 5: each arm runs at least 5 seeds')
-    relative_margin: float = Field(
-        default=0.05,
-        gt=0.0,
-        allow_inf_nan=False,
-        description="Req 24 (U13): each growth panel's δ as r times the reference's MSE",
-    )
-
-class SupervisionRuntimeConfig(BaseModel):
-    '''
-    Which supervision contract training runs under, and the one authoritative bundle.
-
-    Training is always repaired: legacy containment and its ``mode`` key are deleted (roadmap D2).
-    '''
-
-    model_config = ConfigDict(extra='forbid')
-
-    manifest_path: Optional[str] = Field(
-        default=None,
-        description=(
-            'Immutable bundle manifest printed by `naics-embedder data supervision`; required '
-            'before training'
-        ),
-    )
-    contract_version: Literal['stage3-supervision-v2'] = CONTRACT_VERSION
-
-class CheckpointLoadMode(str, Enum):
-    '''
-    How a training run uses a checkpoint: exact resume, the one mode.
-
-    The weights-only migration is deleted (roadmap D2); the option keeps its name and default.
-    '''
-
-    EXACT = 'exact'
 
 # -------------------------------------------------------------------------------------------------
 # Data Loader Configuration
@@ -691,8 +347,6 @@ class CheckpointLoadMode(str, Enum):
 
 class TokenizationConfig(BaseModel):
     '''Configuration for tokenization caching.'''
-
-    model_config = ConfigDict(extra='forbid')
 
     descriptions_parquet: str = Field(
         default='./data/naics_descriptions.parquet',
@@ -702,20 +356,11 @@ class TokenizationConfig(BaseModel):
         default='sentence-transformers/all-MiniLM-L6-v2', description='HuggingFace tokenizer name'
     )
     max_length: Optional[int] = Field(
-        default=None,
-        ge=1,
-        description="Tokens kept per channel text; None is the backbone's trained window",
+        default=None, description='Maximum sequence length (None = use model default)'
     )
     output_path: str = Field(
         default='./data/token_cache/token_cache.pt', description='Path to save tokenization cache'
     )
-
-    @model_validator(mode='after')
-    def fit_the_trained_window(self) -> 'TokenizationConfig':
-        '''Resolve a null max_length to the trained window, and refuse a longer one (Req 9).'''
-
-        self.max_length = check_window(self.tokenizer_name, self.max_length)
-        return self
 
     @classmethod
     def from_yaml(cls, yaml_path: str) -> 'TokenizationConfig':
@@ -735,13 +380,18 @@ class TokenizationConfig(BaseModel):
         return cls(**data)
 
 class StreamingConfig(BaseModel):
-    '''HGCN's streaming triplet cache: the paths, n_negatives and seed it samples and keys on.'''
-
-    model_config = ConfigDict(extra='forbid')
+    '''Configuration for streaming dataset.'''
 
     descriptions_parquet: str = Field(
         default='./data/naics_descriptions.parquet',
         description='Path to descriptions parquet file'
+    )
+    distances_parquet: str = Field(
+        default='./data/naics_distances.parquet', description='Path to distances parquet file'
+    )
+    distance_matrix_parquet: str = Field(
+        default='./data/naics_distance_matrix.parquet',
+        description='Path to distance matrix parquet file',
     )
     relations_parquet: str = Field(
         default='./data/naics_relations.parquet', description='Path to relations parquet file'
@@ -749,6 +399,10 @@ class StreamingConfig(BaseModel):
     triplets_parquet: str = Field(
         default='./data/naics_training_pairs', description='Path to training pairs directory'
     )
+    tokenizer_name: str = Field(
+        default='sentence-transformers/all-MiniLM-L6-v2', description='HuggingFace tokenizer name'
+    )
+    max_length: int = Field(default=512, description='Maximum sequence length for tokenization')
     seed: int = Field(default=42, ge=0, description='Random seed for sampling')
 
     # Sampling parameters
@@ -756,56 +410,151 @@ class StreamingConfig(BaseModel):
         default=24, gt=0, description='Maximum number of negatives per positive'
     )
 
-class TextStreamingConfig(BaseModel):
-    '''
-    The text stage's streaming keys: the descriptions, the tokenizer and the window (P22).
-
-    The sampling keys and the legacy paths left with the old objective (spec 4.5); HGCN's
-    ``StreamingConfig`` keeps the paths, n_negatives and seed its cache reads.
-    '''
-
-    model_config = ConfigDict(extra='forbid')
-
-    descriptions_parquet: str = Field(
-        default='./data/naics_descriptions.parquet',
-        description='Path to descriptions parquet file'
+    # Phase 1 sampling parameters
+    use_phase1_sampling: bool = Field(
+        default=True,
+        description=(
+            'Use Phase 1 tree-distance based sampling '
+            '(inverse weighting, sibling masking, exclusion mining)'
+        ),
     )
-    tokenizer_name: str = Field(
-        default='sentence-transformers/all-MiniLM-L6-v2', description='HuggingFace tokenizer name'
+    phase1_alpha: float = Field(
+        default=1.5,
+        gt=0.0,
+        description='Exponent for inverse tree distance weighting: P(n) ∝ 1 / D_tree(a, n)^α',
     )
-    max_length: int = Field(
-        default=128,
-        ge=1,
-        description="Tokens kept per channel text, at most the backbone's trained window",
+    phase1_exclusion_weight: float = Field(
+        default=100.0,
+        gt=0.0,
+        description='High constant weight for excluded codes in Phase 1 sampling',
+    )
+
+    # On-the-fly sampling with oversampling
+    use_on_the_fly_sampling: bool = Field(
+        default=False,
+        description='Use on-the-fly negative sampling instead of pre-computed cache',
+    )
+    n_candidates: int = Field(
+        default=48,
+        gt=0,
+        description='Total candidate negatives to sample (for Phase 2+ HNM pool)',
+    )
+    n_negatives_phase1: int = Field(
+        default=24,
+        gt=0,
+        description='Number of negatives used in Phase 1 loss (selected from candidates)',
+    )
+
+    # Phase 1 difficulty curriculum (linear annealing)
+    # Hard ratio is derived as 1 - easy - semi to guarantee sum = 1.0
+    phase1_easy_start: float = Field(
+        default=0.70,
+        ge=0.0,
+        le=1.0,
+        description='Easy negative ratio at start of Phase 1 (d >= 6)',
+    )
+    phase1_easy_end: float = Field(
+        default=0.20,
+        ge=0.0,
+        le=1.0,
+        description='Easy negative ratio at end of Phase 1',
+    )
+    phase1_semi_start: float = Field(
+        default=0.20,
+        ge=0.0,
+        le=1.0,
+        description='Semi-hard negative ratio at start of Phase 1 (d = 4-5)',
+    )
+    phase1_semi_end: float = Field(
+        default=0.40,
+        ge=0.0,
+        le=1.0,
+        description='Semi-hard negative ratio at end of Phase 1',
     )
 
     @model_validator(mode='after')
-    def fit_the_trained_window(self) -> 'TextStreamingConfig':
-        '''Refuse a max_length beyond the backbone's trained window (Req 9).'''
-
-        check_window(self.tokenizer_name, self.max_length)
+    def validate_difficulty_ratios(self) -> 'StreamingConfig':
+        """Ensure easy + semi <= 1.0 at both start and end (hard is derived)."""
+        if self.phase1_easy_start + self.phase1_semi_start > 1.0:
+            raise ValueError(
+                f'phase1_easy_start ({self.phase1_easy_start}) + '
+                f'phase1_semi_start ({self.phase1_semi_start}) must be <= 1.0'
+            )
+        if self.phase1_easy_end + self.phase1_semi_end > 1.0:
+            raise ValueError(
+                f'phase1_easy_end ({self.phase1_easy_end}) + '
+                f'phase1_semi_end ({self.phase1_semi_end}) must be <= 1.0'
+            )
+        if self.n_negatives_phase1 > self.n_candidates:
+            raise ValueError(
+                f'n_negatives_phase1 ({self.n_negatives_phase1}) must be <= '
+                f'n_candidates ({self.n_candidates})'
+            )
         return self
+
+
+class SansStaticConfig(BaseModel):
+    '''Configuration for static SANS-style sampling buckets.'''
+
+    near_distance_threshold: float = Field(
+        default=4.0,
+        ge=0.0,
+        description='Tree-distance threshold separating near vs far negatives',
+    )
+    near_bucket_weight: float = Field(
+        default=0.65,
+        ge=0.0,
+        description='Probability mass assigned to near negatives before normalization',
+    )
+    far_bucket_weight: float = Field(
+        default=0.35,
+        ge=0.0,
+        description='Probability mass assigned to far negatives before normalization',
+    )
+    default_distance: float = Field(
+        default=12.0,
+        ge=0.0,
+        description='Fallback tree distance when lookup data is missing',
+    )
+
+    @model_validator(mode='after')
+    def validate_bucket_weights(self) -> 'SansStaticConfig':
+        if self.near_bucket_weight + self.far_bucket_weight <= 0:
+            raise ValueError('near_bucket_weight + far_bucket_weight must be > 0')
+        return self
+
+class SamplingConfig(BaseModel):
+    '''Top-level sampling configuration (data layer strategies).'''
+
+    strategy: Literal['sadc', 'sans_static'] = Field(
+        default='sadc',
+        description='Sampling strategy for dataloader (dynamic SADC vs static SANS)',
+    )
+    sans_static: SansStaticConfig = Field(
+        default_factory=SansStaticConfig, description='Parameters for SANS baseline'
+    )
 
 class DataLoaderConfig(BaseModel):
     '''Data loading and preprocessing configuration.'''
 
-    model_config = ConfigDict(extra='forbid')
-
     tokenization: TokenizationConfig = Field(
         default_factory=TokenizationConfig, description='Tokenization configuration'
     )
-    streaming: TextStreamingConfig = Field(
-        default_factory=TextStreamingConfig,
-        description='The descriptions, tokenizer and window the text stage reads',
+    streaming: StreamingConfig = Field(
+        default_factory=StreamingConfig, description='Streaming configuration'
     )
-    queries_per_step: int = Field(
-        default=128,
-        ge=1,
-        description=(
-            'The most task queries one step reads: an epoch has ceil(queries / queries_per_step) '
-            'steps, and the codes are cut into as many near-equal chunks (spec 4.3)'
-        ),
-    )
+    batch_size: int = Field(default=32, gt=0, le=512, description='Training batch size')
+    num_workers: int = Field(default=4, ge=0, le=32, description='Number of data loading workers')
+    val_split: float = Field(default=0.05, gt=0, lt=1, description='Validation split fraction')
+
+    @field_validator('batch_size')
+    @classmethod
+    def warn_large_batch(cls, v: int) -> int:
+        '''Warn about potentially problematic batch sizes.'''
+
+        if v > 128:
+            logger.warning(f'Large batch_size={v} may cause OOM errors')
+        return v
 
 # -------------------------------------------------------------------------------------------------
 # Model Configuration
@@ -814,16 +563,12 @@ class DataLoaderConfig(BaseModel):
 class LoRAConfig(BaseModel):
     '''LoRA (Low-Rank Adaptation) configuration.'''
 
-    model_config = ConfigDict(extra='forbid')
-
     r: int = Field(default=8, gt=0, le=64, description='LoRA rank (lower = fewer parameters)')
     alpha: int = Field(default=16, gt=0, description='LoRA scaling factor')
     dropout: float = Field(default=0.1, ge=0, le=1, description='LoRA dropout rate')
 
 class MoEConfig(BaseModel):
     '''Mixture of Experts configuration.'''
-
-    model_config = ConfigDict(extra='forbid')
 
     num_experts: int = Field(default=4, gt=0, le=16, description='Number of expert networks')
     top_k: int = Field(default=2, gt=0, description='Number of experts to activate per input')
@@ -843,38 +588,26 @@ class MoEConfig(BaseModel):
 class ModelConfig(BaseModel):
     '''Model architecture configuration.'''
 
-    model_config = ConfigDict(extra='forbid')
-
     base_model_name: str = Field(
         default='sentence-transformers/all-MiniLM-L6-v2', description='HuggingFace base model name'
     )
-    fusion: Literal['masked_mean', 'attention', 'moe'] = Field(
-        default='masked_mean',
-        description='Channel fusion: masked_mean (the default), attention, or moe (an ablation)',
-    )
-    dimension: Literal[8, 16, 32] = Field(
-        default=16, description='Embedding dimension: the one Linear(hidden -> d) before the head'
-    )
-    geometry: Literal['euclidean', 'spherical', 'hyperbolic'] = Field(
-        default='hyperbolic',
-        description=(
-            'The geometry arm (Req 12): the head, its training and decoding distance and the '
-            'export form; the radial term applies under hyperbolic only'
-        ),
-    )
-    radius_bound: float = Field(
-        default=8.0,
-        gt=0,
-        allow_inf_nan=False,
-        description=(
-            'R, the bound on every radius, read only under hyperbolic: the head gives a vector of '
-            'norm v the radius R * tanh(v / R), which passes gradient at any length (Req 13)'
-        ),
-    )
     lora: LoRAConfig = Field(default_factory=LoRAConfig, description='LoRA configuration')
     moe: MoEConfig = Field(
-        default_factory=MoEConfig,
-        description='Mixture of Experts configuration, read only under fusion moe',
+        default_factory=MoEConfig, description='Mixture of Experts configuration'
+    )
+    eval_sample_size: int = Field(
+        default=500, gt=0, le=2125, description='Number of codes to sample for evaluation'
+    )
+    eval_every_n_epochs: int = Field(default=1, gt=0, description='Run evaluation every N epochs')
+    parent_eval_top_k: int = Field(
+        default=1,
+        ge=1,
+        description='Top-k nearest neighbors used for parent retrieval diagnostics',
+    )
+    child_eval_top_k: int = Field(
+        default=5,
+        ge=1,
+        description='Top-k nearest neighbors used for child retrieval diagnostics',
     )
 
 # -------------------------------------------------------------------------------------------------
@@ -882,84 +615,46 @@ class ModelConfig(BaseModel):
 # -------------------------------------------------------------------------------------------------
 
 class LossConfig(BaseModel):
-    '''
-    Loss function configuration: Req 11's three terms and their two learned logit scales (spec
-    4.1).
+    '''Loss function configuration.'''
 
-    The logit-scale keys refuse exactly what ``LogitScale`` refuses (P22), so a configuration that
-    validates never fails when the model builds its scales.
-    '''
-
-    model_config = ConfigDict(extra='forbid')
-
-    code_code_weight: float = Field(
-        default=1.0,
+    temperature: float = Field(
+        default=0.07, gt=0, le=1, description='Temperature for contrastive loss'
+    )
+    curvature: float = Field(default=1.0, gt=0, description='Curvature for hyperbolic space')
+    base_margin: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=2.0,
+        description='Base margin for adaptive margin miner (higher = stricter separation)',
+    )
+    hierarchy_weight: float = Field(
+        default=0.1,
         ge=0,
-        allow_inf_nan=False,
-        description="w_c, the code-code listwise term's weight in the total",
+        le=1.0,
+        description='Weight for hierarchy preservation loss component (0.0 to disable)',
     )
-    radial_weight: float = Field(
-        default=1.0,
+    rank_order_weight: float = Field(
+        default=0.15,
         ge=0,
-        allow_inf_nan=False,
-        description="w_r, the radial term's weight in the total, read only under hyperbolic",
-    )
-    target_temperature: float = Field(
-        default=1.0,
-        gt=0,
-        allow_inf_nan=False,
-        description='τ_t, the temperature of the code-code target softmax(-D* / τ_t)',
-    )
-    radial_step: float = Field(
-        default=1.0,
-        gt=0,
-        allow_inf_nan=False,
+        le=1.0,
         description=(
-            "ρ, the radius from one level to the next, read only under hyperbolic: level λ's "
-            'target is ρ · (λ - 1)'
+            'Weight for rank order preservation loss (Spearman correlation optimization, 0.0 to disable)'
         ),
     )
-    logit_scale_init: float = Field(
-        default=1.0,
-        allow_inf_nan=False,
-        description=('Where both learned logit scales s = exp(θ) start, inside logit_scale_range'),
-    )
-    logit_scale_range: List[float] = Field(
-        default_factory=lambda: [0.01, 100.0],
-        min_length=2,
-        max_length=2,
+    radius_reg_weight: float = Field(
+        default=0.01,
+        ge=0,
+        le=1.0,
         description=(
-            '[low, high], the range both logit scales are clamped to, with 0 < low < high; the '
-            'scales take no weight decay'
+            'Weight for radius regularization to prevent hyperbolic radius instability (0.0 to disable)'
         ),
     )
-
-    @field_validator('logit_scale_range')
-    @classmethod
-    def range_is_positive_and_not_empty(cls, value: List[float]) -> List[float]:
-        '''Spec section 5: refuse a range that is empty or not positive, or has an end that is not
-        finite, as ``LogitScale`` does.'''
-
-        low, high = value
-        if not (math.isfinite(low) and math.isfinite(high)):
-            raise ValueError(f'logit_scale_range takes finite ends, not [{low!r}, {high!r}]')
-        if not 0 < low < high:
-            raise ValueError(
-                f'logit_scale_range must satisfy 0 < low < high, not [{low!r}, {high!r}]'
-            )
-        return value
-
-    @model_validator(mode='after')
-    def init_lies_in_the_range(self) -> 'LossConfig':
-        '''Both scales start at logit_scale_init, which must lie inside logit_scale_range.'''
-
-        low, high = self.logit_scale_range
-        if not low <= self.logit_scale_init <= high:
-            raise ValueError(
-                f'logit_scale_init must lie inside logit_scale_range [{low!r}, {high!r}], not '
-                f'{self.logit_scale_init!r}'
-            )
-        return self
+    level_radius_weight: float = Field(
+        default=0.05,
+        ge=0,
+        le=1.0,
+        description='Weight for hierarchy-level-aware radius prior (0.0 to disable)',
+    )
 
 # -------------------------------------------------------------------------------------------------
 # Training Configuration
@@ -968,43 +663,23 @@ class LossConfig(BaseModel):
 class TrainerConfig(BaseModel):
     '''PyTorch Lightning Trainer configuration.'''
 
-    model_config = ConfigDict(extra='forbid')
-
     max_epochs: int = Field(
-        default=40,
-        gt=0,
-        le=1000,
-        description='The epoch budget: each epoch reads every code and every task query once',
+        default=10, gt=0, le=1000, description='Maximum number of training epochs'
     )
     accelerator: str = Field(
         default='auto', description='Training accelerator (auto, gpu, cpu, mps)'
     )
-    devices: int = Field(
-        default=1,
-        gt=0,
-        description='Number of devices; training runs on one, since the code cache is per process',
-    )
+    devices: int = Field(default=1, gt=0, description='Number of devices to use')
     precision: str = Field(
-        default='bf16-mixed',
-        description='Training precision on CUDA (32, 16-mixed, bf16-mixed); elsewhere 32-true',
+        default='16-mixed', description='Training precision (32, 16-mixed, bf16-mixed)'
     )
     gradient_clip_val: float = Field(default=1.0, gt=0, description='Gradient clipping value')
     accumulate_grad_batches: int = Field(
-        default=1,
-        gt=0,
-        description=(
-            'Steps per optimizer step; 1 (spec 4.3). The warmup counts optimizer steps, so a '
-            'value k lengthens it to k times warmup_epochs'
-        ),
+        default=1, gt=0, description='Number of batches for gradient accumulation'
     )
     log_every_n_steps: int = Field(default=10, gt=0, description='Log metrics every N steps')
     val_check_interval: float = Field(
-        default=1.0,
-        gt=0,
-        description=(
-            'Unread: the text stage runs no validation loop, and the outcome monitor reads the '
-            "validation split at each epoch's end (spec 4.4)"
-        ),
+        default=1.0, gt=0, description='Run validation every N epochs (or fraction)'
     )
 
     @field_validator('accelerator')
@@ -1017,18 +692,6 @@ class TrainerConfig(BaseModel):
             raise ValueError(f'accelerator must be one of {valid}')
         return v
 
-    @field_validator('devices')
-    @classmethod
-    def validate_devices(cls, v: int) -> int:
-        '''Refuse more than one device (spec 4.5): each process would hold its own code cache.'''
-
-        if v > 1:
-            raise ValueError(
-                f'devices must be 1, not {v}: training runs on one device, because the code '
-                'cache is per process'
-            )
-        return v
-
     @field_validator('precision')
     @classmethod
     def validate_precision(cls, v: str) -> str:
@@ -1039,42 +702,127 @@ class TrainerConfig(BaseModel):
             raise ValueError(f'precision must be one of {valid}')
         return v
 
+class AnnealConfig(BaseModel):
+    '''Configuration for curriculum annealing schedules.'''
+
+    enabled: bool = Field(default=False, description='Enable continuous annealing schedule')
+    alpha_start: float = Field(
+        default=1.5, gt=0, description='Starting tree-distance exponent for Phase 1 weighting'
+    )
+    alpha_end: float = Field(
+        default=0.8, gt=0, description='Ending tree-distance exponent after annealing'
+    )
+    epochs: int = Field(default=50, gt=0, description='Number of epochs over which to anneal')
+    metric_name: Optional[str] = Field(
+        default=None,
+        description='Optional metric key; when satisfied, annealing completes immediately',
+    )
+    metric_threshold: Optional[float] = Field(
+        default=None,
+        description='Threshold for metric trigger (requires metric_name)',
+    )
+    metric_direction: Literal['above', 'below'] = Field(
+        default='below',
+        description='Interpret metric as reaching threshold when going "below" or "above" it',
+    )
+    router_mix_start: float = Field(
+        default=0.3,
+        ge=0.0,
+        le=1.0,
+        description='Initial ratio of router-guided negatives during annealing',
+    )
+    router_mix_end: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description='Final ratio of router-guided negatives once annealing completes',
+    )
+
+class CurriculumConfig(BaseModel):
+    '''Structure-Aware Dynamic Curriculum (SADC) scheduler configuration.'''
+
+    phase1_end: float = Field(
+        default=0.3,
+        ge=0,
+        le=1,
+        description='End of Phase 1 (Structural Initialization) as fraction of max epochs',
+    )
+    phase2_end: float = Field(
+        default=0.7,
+        ge=0,
+        le=1,
+        description='End of Phase 2 (Geometric Refinement) as fraction of max epochs',
+    )
+    phase3_end: float = Field(
+        default=1.0,
+        ge=0,
+        le=1,
+        description='End of Phase 3 (False Negative Mitigation) as fraction of max epochs',
+    )
+    tree_distance_alpha: float = Field(
+        default=1.5, gt=0, description='Exponent for inverse tree-distance weighting of negatives'
+    )
+    sibling_distance_threshold: float = Field(
+        default=2.0, ge=0, description='Distance threshold for sibling masking in Phase 1'
+    )
+    fn_curriculum_start_epoch: int = Field(
+        default=10, ge=0, description='Epoch to begin clustering-based false-negative elimination'
+    )
+    fn_cluster_every_n_epochs: int = Field(
+        default=5, gt=0, description='Frequency (in epochs) for refreshing clustering in Phase 3'
+    )
+    fn_num_clusters: int = Field(
+        default=500, gt=0, description='Number of clusters used in false-negative elimination'
+    )
+    phase_mode: Literal['three_phase', 'two_phase'] = Field(
+        default='three_phase',
+        description='Use legacy three-phase schedule or merge phases 2/3 into one stage',
+    )
+    anneal: AnnealConfig = Field(
+        default_factory=AnnealConfig, description='Continuous annealing schedule configuration'
+    )
+
+    @model_validator(mode='after')
+    def validate_phase_boundaries(self) -> 'CurriculumConfig':
+        '''Ensure curriculum phases progress monotonically.'''
+
+        if not (self.phase1_end <= self.phase2_end <= self.phase3_end):
+            raise ValueError(
+                'Curriculum phases must satisfy phase1_end <= phase2_end <= phase3_end'
+            )
+        return self
+
+class FalseNegativeConfig(BaseModel):
+    '''Configuration for handling false negatives during training.'''
+
+    strategy: Literal['eliminate', 'attract', 'hybrid'] = Field(
+        default='eliminate',
+        description='False negative handling strategy (mask, attract, or hybrid)',
+    )
+    attraction_weight: float = Field(
+        default=0.1,
+        ge=0.0,
+        description='Weight of auxiliary attraction loss when strategy != eliminate',
+    )
+    attraction_metric: Literal['cosine', 'l2'] = Field(
+        default='cosine',
+        description='Metric used for attraction losses when strategy requires it',
+    )
+
 class TrainingConfig(BaseModel):
     '''Optimizer and training configuration.'''
 
-    model_config = ConfigDict(extra='forbid')
-
-    learning_rate: float = Field(default=1e-4, gt=0, lt=1, description="AdamW's base learning rate")
+    learning_rate: float = Field(
+        default=2e-4, gt=0, lt=1, description='Learning rate for optimizer'
+    )
     weight_decay: float = Field(
-        default=0.01,
-        ge=0,
-        lt=1,
-        description="AdamW's weight decay, on every parameter but the logit scales",
+        default=0.01, ge=0, lt=1, description='Weight decay (L2 regularization)'
     )
-    warmup_epochs: int = Field(
-        default=1,
-        ge=0,
-        description=(
-            'W, the epochs of the linear warmup to the base rate; 0 for none. A plateau cut can '
-            'come at the end of epoch lr_plateau_patience + 1 (from 0), and a cut inside the '
-            'warmup is overwritten by it, so keep W at most lr_plateau_patience + 2'
-        ),
-    )
-    lr_plateau_factor: float = Field(
-        default=0.5,
-        gt=0,
-        lt=1,
-        description='The factor ReduceLROnPlateau cuts the learning rate by, in (0, 1)',
-    )
-    lr_plateau_patience: int = Field(
-        default=2,
-        ge=0,
-        description='The epochs without a higher val/outcome_mrr the plateau waits before a cut',
-    )
-    early_stopping_patience: int = Field(
-        default=5,
-        ge=1,
-        description='The epochs without a higher val/outcome_mrr before training stops',
+    warmup_steps: int = Field(default=500, ge=0, description='Number of warmup steps')
+    use_warmup_cosine: bool = Field(
+        default=False,
+        description='Use warmup + cosine decay scheduler instead of ReduceLROnPlateau. '
+        'Beneficial for large training jobs with many epochs.',
     )
     trainer: TrainerConfig = Field(
         default_factory=TrainerConfig, description='PyTorch Lightning Trainer config'
@@ -1087,19 +835,9 @@ class TrainingConfig(BaseModel):
 class GraphConfig(BaseModel):
     '''Base configuration for HGCN training.'''
 
-    model_config = ConfigDict(extra='forbid')
-
     encodings_parquet: str = Field(
         default='./output/hyperbolic_projection/encodings.parquet',
         description='Path to input hyperbolic embeddings parquet file',
-    )
-    supervision_manifest_path: Optional[str] = Field(
-        default=None,
-        description=(
-            'Stage-3 supervision bundle manifest; when set, relations, training pairs, the '
-            'distance matrix, and the curriculum difficulty thresholds are all read from that one '
-            'validated bundle'
-        ),
     )
     relations_parquet: str = Field(
         default='./data/naics_relations.parquet', description='Path to relations parquet file'
@@ -1197,13 +935,6 @@ class GraphConfig(BaseModel):
     curriculum_cache_dir: str = Field(
         default='./data/curriculum_cache',
         description='Directory containing curriculum preprocessing artifacts',
-    )
-    difficulty_thresholds_path: Optional[str] = Field(
-        default=None,
-        description=(
-            'Curriculum difficulty thresholds JSON; taken from the supervision bundle when a '
-            'manifest is set, else read from curriculum_cache_dir'
-        ),
     )
     curriculum_warmup_epochs: int = Field(
         default=2, ge=0, description='Number of epochs using warmup curriculum filters'
@@ -1307,14 +1038,16 @@ class GraphConfig(BaseModel):
 class Config(BaseModel):
     '''Main configuration for NAICS training.'''
 
-    model_config = ConfigDict(extra='forbid')
-
     experiment_name: str = Field(
-        default='reference',
-        description='Experiment name: the run checkpoints into <checkpoint_dir>/<experiment_name>',
+        default='default', description='Experiment name for logging and checkpoints'
     )
     seed: int = Field(default=42, ge=0, description='Random seed for reproducibility')
+    curriculum: CurriculumConfig = Field(
+        default_factory=CurriculumConfig,
+        description='Dynamic SADC curriculum scheduler configuration',
+    )
     dirs: DirConfig = Field(default_factory=DirConfig, description='File system paths')
+    data: DataConfig = Field(default_factory=DataConfig, description='Data configuration')
     data_loader: DataLoaderConfig = Field(
         default_factory=DataLoaderConfig, description='Data loading configuration'
     )
@@ -1325,9 +1058,11 @@ class Config(BaseModel):
     training: TrainingConfig = Field(
         default_factory=TrainingConfig, description='Training configuration'
     )
-    supervision: SupervisionRuntimeConfig = Field(
-        default_factory=SupervisionRuntimeConfig,
-        description='Stage-3 supervision contract and authoritative bundle',
+    sampling: SamplingConfig = Field(
+        default_factory=SamplingConfig, description='Sampling strategy configuration'
+    )
+    false_negatives: FalseNegativeConfig = Field(
+        default_factory=FalseNegativeConfig, description='False negative mitigation strategy'
     )
 
     @classmethod
@@ -1385,25 +1120,23 @@ class Config(BaseModel):
 
         logger.info(f'Saved config to {path}')
 
+    class ConfigDict:
+        '''Pydantic v2 configuration.'''
+
+        validate_assignment = True
+        extra = 'forbid'
+        str_strip_whitespace = True
+
 # -------------------------------------------------------------------------------------------------
 # Helper Functions
 # -------------------------------------------------------------------------------------------------
 
 def parse_override_value(value: str) -> Any:
-    '''
-    Parse override value from string to appropriate type.
-
-    A bracketed list is read as a Python literal before anything else, so a list with a decimal
-    point (``loss.logit_scale_range=[0.01, 100]``) is a list, not the string it would otherwise
-    be; a bracketed value that is not a literal stays a string.
-    '''
+    '''Parse override value from string to appropriate type.'''
 
     try:
         if value.lower() in ('true', 'false'):
             return value.lower() == 'true'
-
-        if value.strip().startswith('['):
-            return ast.literal_eval(value)
 
         if '.' in value or 'e' in value.lower():
             return float(value)
@@ -1413,37 +1146,9 @@ def parse_override_value(value: str) -> Any:
         except ValueError:
             pass
 
+        import ast
+
         return ast.literal_eval(value)
 
     except (ValueError, SyntaxError):
-        return value
-
-# -------------------------------------------------------------------------------------------------
-# Remote transport configuration (separate from training settings)
-# -------------------------------------------------------------------------------------------------
-
-class RemoteConfig(BaseModel):
-    '''Strict settings for code transport and session-specific result pulls.'''
-
-    model_config = ConfigDict(extra='forbid')
-
-    repo_dir: str = '~/naics-embedder'
-    sync_interval_seconds: int = Field(default=600, gt=0)
-    in_flight_seconds: int = Field(default=120, ge=0)
-    untracked_cap_bytes: int = Field(default=10000000, ge=0)
-    pulled_directories: List[str] = Field(
-        default_factory=lambda: ['checkpoints', 'outputs', 'logs', '.remote/segments']
-    )
-    instance_scan_ignore: List[str] = Field(
-        default_factory=lambda: ['__pycache__/', '*.pyc', '.pytest_cache/', '.ipynb_checkpoints/']
-    )
-    rsync_path: Optional[str] = None
-
-    @field_validator('pulled_directories')
-    @classmethod
-    def fixed_pull_roots(cls, value: List[str]) -> List[str]:
-        '''Permit exactly the four contractual result roots, in any order.'''
-        roots = {'checkpoints', 'outputs', 'logs', '.remote/segments'}
-        if len(value) != len(roots) or set(value) != roots:
-            raise ValueError('pulled_directories must contain the four contractual roots')
         return value

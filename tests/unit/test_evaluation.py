@@ -2,14 +2,23 @@
 Unit tests for text model evaluation module.
 
 Tests cover:
-- EmbeddingEvaluator (Lorentz distances; the flat metrics are refused)
+- EmbeddingEvaluator (distance and similarity computation)
+- RetrievalMetrics (precision@k, recall@k, MAP, NDCG)
 - HierarchyMetrics (cophenetic correlation, Spearman correlation, distortion)
+- EmbeddingStatistics (statistics computation, collapse detection)
+- NAICSEvaluationRunner (full evaluation pipeline)
 '''
 
 import pytest
 import torch
 
-from naics_embedder.metrics import EmbeddingEvaluator, HierarchyMetrics
+from naics_embedder.metrics import (
+    EmbeddingEvaluator,
+    EmbeddingStatistics,
+    HierarchyMetrics,
+    NAICSEvaluationRunner,
+    RetrievalMetrics,
+)
 
 # -------------------------------------------------------------------------------------------------
 # Fixtures
@@ -43,6 +52,17 @@ def sample_tree_distances(test_device):
     distances.fill_diagonal_(0.0)
     return distances
 
+@pytest.fixture
+def sample_ground_truth_relevance(test_device):
+    '''Generate binary relevance matrix.'''
+    torch.manual_seed(42)
+    # Create sparse relevance matrix (only some pairs are relevant)
+    relevance = torch.zeros(20, 20, device=test_device)
+    # Make first 5 items relevant to each other
+    relevance[:5, :5] = 1.0
+    relevance.fill_diagonal_(0.0)  # Exclude self
+    return relevance
+
 # -------------------------------------------------------------------------------------------------
 # EmbeddingEvaluator Tests
 # -------------------------------------------------------------------------------------------------
@@ -57,6 +77,27 @@ class TestEmbeddingEvaluator:
         # get_device() returns a string, not torch.device
         assert isinstance(evaluator.device, str)
         assert evaluator.device in ['cpu', 'cuda', 'mps']
+
+    def test_compute_pairwise_distances_euclidean(self, sample_embeddings):
+        '''Test Euclidean distance computation.'''
+        evaluator = EmbeddingEvaluator()
+        distances = evaluator.compute_pairwise_distances(sample_embeddings, metric='euclidean')
+
+        assert distances.shape == (20, 20)
+        assert torch.allclose(distances, distances.t())  # Symmetric
+        # Zero diagonal
+        assert torch.allclose(torch.diag(distances), torch.zeros(20, device=distances.device))
+
+    def test_compute_pairwise_distances_cosine(self, sample_embeddings):
+        '''Test cosine distance computation.'''
+        evaluator = EmbeddingEvaluator()
+        distances = evaluator.compute_pairwise_distances(sample_embeddings, metric='cosine')
+
+        assert distances.shape == (20, 20)
+        # Allow small numerical errors (cosine distance should be >= -1e-6)
+        assert torch.all(distances >= -1e-6)  # Non-negative (with numerical tolerance)
+        assert torch.all(distances <= 2.0 + 1e-6)  # Cosine distance is in [0, 2]
+        assert torch.allclose(distances, distances.t())  # Symmetric
 
     def test_compute_pairwise_distances_lorentz(self, sample_lorentz_embeddings):
         '''Test Lorentz distance computation.'''
@@ -78,21 +119,154 @@ class TestEmbeddingEvaluator:
         with pytest.raises(ValueError, match='Unknown metric'):
             evaluator.compute_pairwise_distances(sample_embeddings, metric='invalid')
 
-    def test_lorentz_is_the_default_metric(self, sample_lorentz_embeddings):
-        '''HGCN's hyperbolic points are the evaluator's only input.'''
+    def test_compute_similarity_matrix_cosine(self, sample_embeddings):
+        '''Test cosine similarity computation.'''
         evaluator = EmbeddingEvaluator()
+        similarities = evaluator.compute_similarity_matrix(sample_embeddings, metric='cosine')
 
-        assert torch.equal(
-            evaluator.compute_pairwise_distances(sample_lorentz_embeddings),
-            evaluator.compute_pairwise_distances(sample_lorentz_embeddings, metric='lorentz'),
+        assert similarities.shape == (20, 20)
+        # Allow small numerical errors (cosine similarity should be in [-1, 1] with tolerance)
+        assert torch.all(similarities >= -1.0 - 1e-6) and torch.all(similarities <= 1.0 + 1e-6)
+        assert torch.allclose(similarities, similarities.t())  # Symmetric
+        # Self-similarity = 1
+        assert torch.allclose(
+            torch.diag(similarities),
+            torch.ones(20, device=similarities.device),
+            atol=1e-5,
         )
 
-    @pytest.mark.parametrize('metric', ['euclidean', 'cosine'])
-    def test_the_flat_metrics_are_refused(self, sample_embeddings, metric):
-        '''Flat arms take their distances from panels.decoding, not from the evaluator.'''
+    def test_compute_similarity_matrix_dot(self, sample_embeddings):
+        '''Test dot product similarity computation.'''
+        evaluator = EmbeddingEvaluator()
+        similarities = evaluator.compute_similarity_matrix(sample_embeddings, metric='dot')
+
+        assert similarities.shape == (20, 20)
+        assert torch.allclose(similarities, similarities.t())  # Symmetric
+
+    def test_compute_similarity_matrix_invalid_metric(self, sample_embeddings):
+        '''Test error handling for invalid similarity metric.'''
         evaluator = EmbeddingEvaluator()
         with pytest.raises(ValueError, match='Unknown metric'):
-            evaluator.compute_pairwise_distances(sample_embeddings, metric=metric)
+            evaluator.compute_similarity_matrix(sample_embeddings, metric='invalid')
+
+# -------------------------------------------------------------------------------------------------
+# RetrievalMetrics Tests
+# -------------------------------------------------------------------------------------------------
+
+@pytest.mark.unit
+class TestRetrievalMetrics:
+    '''Test suite for RetrievalMetrics.'''
+
+    def test_init(self, test_device):
+        '''Test metrics initialization.'''
+        metrics = RetrievalMetrics()
+        # get_device() returns a string, not torch.device
+        assert isinstance(metrics.device, str)
+        assert metrics.device in ['cpu', 'cuda', 'mps']
+
+    def test_precision_at_k(self, sample_embeddings, sample_ground_truth_relevance):
+        '''Test precision@k computation.'''
+        metrics = RetrievalMetrics()
+        evaluator = EmbeddingEvaluator()
+        distances = evaluator.compute_pairwise_distances(sample_embeddings, metric='euclidean')
+
+        precision = metrics.precision_at_k(distances, sample_ground_truth_relevance, k=5)
+
+        assert precision.shape == (20, )
+        assert torch.all(precision >= 0.0) and torch.all(precision <= 1.0)  # Precision in [0, 1]
+
+    def test_precision_at_k_edge_cases(self, test_device):
+        '''Test precision@k with edge cases.'''
+        metrics = RetrievalMetrics()
+        # Create simple case: 2 items, one relevant
+        distances = torch.tensor([[0.0, 1.0], [1.0, 0.0]], device=test_device)
+        relevance = torch.tensor([[0.0, 1.0], [1.0, 0.0]], device=test_device)
+
+        precision = metrics.precision_at_k(distances, relevance, k=1)
+        assert precision[0] == 1.0  # First item should retrieve relevant item
+        assert precision[1] == 1.0  # Second item should retrieve relevant item
+
+    def test_recall_at_k(self, sample_embeddings, sample_ground_truth_relevance):
+        '''Test recall@k computation.'''
+        metrics = RetrievalMetrics()
+        evaluator = EmbeddingEvaluator()
+        distances = evaluator.compute_pairwise_distances(sample_embeddings, metric='euclidean')
+
+        recall = metrics.recall_at_k(distances, sample_ground_truth_relevance, k=5)
+
+        assert recall.shape == (20, )
+        assert torch.all(recall >= 0.0) and torch.all(recall <= 1.0)  # Recall in [0, 1]
+
+    def test_recall_at_k_no_relevant(self, test_device):
+        '''Test recall@k when there are no relevant items.'''
+        metrics = RetrievalMetrics()
+        distances = torch.rand(5, 5, device=test_device)
+        distances.fill_diagonal_(0.0)
+        relevance = torch.zeros(5, 5, device=test_device)
+
+        recall = metrics.recall_at_k(distances, relevance, k=3)
+        # Should handle gracefully (clamped to avoid division by zero)
+        assert recall.shape == (5, )
+
+    def test_mean_average_precision(self, sample_embeddings, sample_ground_truth_relevance):
+        '''Test MAP computation.'''
+        metrics = RetrievalMetrics()
+        evaluator = EmbeddingEvaluator()
+        distances = evaluator.compute_pairwise_distances(sample_embeddings, metric='euclidean')
+
+        map_score = metrics.mean_average_precision(distances, sample_ground_truth_relevance)
+
+        assert isinstance(map_score, torch.Tensor)
+        assert map_score.shape == ()  # Scalar
+        assert map_score >= 0.0 and map_score <= 1.0  # MAP in [0, 1]
+
+    def test_mean_average_precision_with_k(self, sample_embeddings, sample_ground_truth_relevance):
+        '''Test MAP computation with k limit.'''
+        metrics = RetrievalMetrics()
+        evaluator = EmbeddingEvaluator()
+        distances = evaluator.compute_pairwise_distances(sample_embeddings, metric='euclidean')
+
+        map_score = metrics.mean_average_precision(distances, sample_ground_truth_relevance, k=10)
+
+        assert isinstance(map_score, torch.Tensor)
+        assert map_score >= 0.0 and map_score <= 1.0
+
+    def test_ndcg_at_k(self, sample_embeddings, test_device):
+        '''Test NDCG@k computation.'''
+        metrics = RetrievalMetrics()
+        evaluator = EmbeddingEvaluator()
+        distances = evaluator.compute_pairwise_distances(sample_embeddings, metric='euclidean')
+
+        # Create relevance scores (higher = more relevant)
+        relevance_scores = torch.rand(20, 20, device=test_device)
+        relevance_scores.fill_diagonal_(0.0)
+
+        ndcg = metrics.ndcg_at_k(distances, relevance_scores, k=10)
+
+        assert ndcg.shape == (20, )
+        assert torch.all(ndcg >= 0.0) and torch.all(ndcg <= 1.0)  # NDCG in [0, 1]
+
+    def test_ndcg_at_k_perfect_ranking(self, test_device):
+        '''Test NDCG@k with perfect ranking.'''
+        metrics = RetrievalMetrics()
+        # Create distances where closest items have highest relevance
+        distances = torch.tensor(
+            [
+                [0.0, 0.1, 0.2, 0.3],
+                [0.1, 0.0, 0.2, 0.3],
+                [0.2, 0.2, 0.0, 0.3],
+                [0.3, 0.3, 0.3, 0.0],
+            ],
+            device=test_device,
+        )
+
+        # Relevance scores: closer = higher relevance
+        relevance_scores = 1.0 - distances
+        relevance_scores.fill_diagonal_(0.0)
+
+        ndcg = metrics.ndcg_at_k(distances, relevance_scores, k=3)
+        # Should be close to 1.0 for perfect ranking
+        assert torch.all(ndcg > 0.8)
 
 # -------------------------------------------------------------------------------------------------
 # HierarchyMetrics Tests
@@ -112,7 +286,8 @@ class TestHierarchyMetrics:
     def test_cophenetic_correlation(self, sample_embeddings, sample_tree_distances):
         '''Test cophenetic correlation computation.'''
         metrics = HierarchyMetrics()
-        emb_distances = torch.cdist(sample_embeddings, sample_embeddings)
+        evaluator = EmbeddingEvaluator()
+        emb_distances = evaluator.compute_pairwise_distances(sample_embeddings, metric='euclidean')
 
         result = metrics.cophenetic_correlation(emb_distances, sample_tree_distances)
 
@@ -127,7 +302,8 @@ class TestHierarchyMetrics:
     ):
         '''Test cophenetic correlation with minimum distance filter.'''
         metrics = HierarchyMetrics()
-        emb_distances = torch.cdist(sample_embeddings, sample_embeddings)
+        evaluator = EmbeddingEvaluator()
+        emb_distances = evaluator.compute_pairwise_distances(sample_embeddings, metric='euclidean')
 
         result = metrics.cophenetic_correlation(
             emb_distances, sample_tree_distances, min_distance=1.0
@@ -157,7 +333,8 @@ class TestHierarchyMetrics:
     def test_spearman_correlation(self, sample_embeddings, sample_tree_distances):
         '''Test Spearman correlation computation.'''
         metrics = HierarchyMetrics()
-        emb_distances = torch.cdist(sample_embeddings, sample_embeddings)
+        evaluator = EmbeddingEvaluator()
+        emb_distances = evaluator.compute_pairwise_distances(sample_embeddings, metric='euclidean')
 
         result = metrics.spearman_correlation(emb_distances, sample_tree_distances)
 
@@ -194,7 +371,8 @@ class TestHierarchyMetrics:
     def test_distortion(self, sample_embeddings, sample_tree_distances):
         '''Test distortion metrics computation.'''
         metrics = HierarchyMetrics()
-        emb_distances = torch.cdist(sample_embeddings, sample_embeddings)
+        evaluator = EmbeddingEvaluator()
+        emb_distances = evaluator.compute_pairwise_distances(sample_embeddings, metric='euclidean')
 
         result = metrics.distortion(emb_distances, sample_tree_distances)
 
@@ -227,7 +405,8 @@ class TestHierarchyMetrics:
     def test_ndcg_ranking(self, sample_embeddings, sample_tree_distances):
         '''Test NDCG ranking computation.'''
         metrics = HierarchyMetrics()
-        emb_distances = torch.cdist(sample_embeddings, sample_embeddings)
+        evaluator = EmbeddingEvaluator()
+        emb_distances = evaluator.compute_pairwise_distances(sample_embeddings, metric='euclidean')
 
         result = metrics.ndcg_ranking(emb_distances, sample_tree_distances, k_values=[5, 10])
 
@@ -236,50 +415,224 @@ class TestHierarchyMetrics:
         assert result['ndcg@5'] >= 0.0 and result['ndcg@5'] <= 1.0
         assert result['ndcg@10'] >= 0.0 and result['ndcg@10'] <= 1.0
 
-    def test_ndcg_ranking_without_enough_valid_codes_is_zero_over_no_queries(self, test_device):
-        '''An anchor needs max(k_values) valid codes. When none has them, each NDCG@k is a zero
-        tensor (HGCN detaches it) over 0 queries.'''
-        metrics = HierarchyMetrics()
-        # Each anchor has 2 valid codes, fewer than max(k_values) = 3, though NDCG@2 is defined
-        tree_distances = torch.tensor(
-            [
-                [0.0, 1.0, 2.0],
-                [1.0, 0.0, 1.0],
-                [2.0, 1.0, 0.0],
-            ],
-            device=test_device,
+# -------------------------------------------------------------------------------------------------
+# EmbeddingStatistics Tests
+# -------------------------------------------------------------------------------------------------
+
+@pytest.mark.unit
+class TestEmbeddingStatistics:
+    '''Test suite for EmbeddingStatistics.'''
+
+    def test_init(self, test_device):
+        '''Test statistics initialization.'''
+        stats = EmbeddingStatistics()
+        # get_device() returns a string, not torch.device
+        assert isinstance(stats.device, str)
+        assert stats.device in ['cpu', 'cuda', 'mps']
+
+    def test_compute_statistics(self, sample_embeddings):
+        '''Test statistics computation.'''
+        stats = EmbeddingStatistics()
+        result = stats.compute_statistics(sample_embeddings)
+
+        assert 'mean_norm' in result
+        assert 'std_norm' in result
+        assert 'min_norm' in result
+        assert 'max_norm' in result
+        assert 'mean_embedding' in result
+        assert 'std_embedding' in result
+        assert 'mean_pairwise_distance' in result
+        assert 'std_pairwise_distance' in result
+
+        assert result['mean_norm'] > 0.0
+        assert result['min_norm'] >= 0.0
+        assert result['max_norm'] >= result['min_norm']
+
+    def test_compute_statistics_shape(self, test_device):
+        '''Test statistics with different embedding shapes.'''
+        stats = EmbeddingStatistics()
+        embeddings = torch.randn(10, 64, device=test_device)
+        result = stats.compute_statistics(embeddings)
+
+        assert result['mean_embedding'].shape == (64, )  # Per-dimension mean
+        assert isinstance(result['std_embedding'], torch.Tensor)  # Scalar
+
+    def test_check_collapse_no_collapse(self, sample_embeddings):
+        '''Test collapse detection with non-collapsed embeddings.'''
+        stats = EmbeddingStatistics()
+        result = stats.check_collapse(sample_embeddings)
+
+        assert 'variance_collapsed' in result
+        assert 'norm_collapsed' in result
+        assert 'distance_collapsed' in result
+        assert 'any_collapse' in result
+        assert isinstance(result['any_collapse'], bool)
+        # Random embeddings might be detected as collapsed if variance is low
+        # Just check that the function runs and returns valid results
+        assert isinstance(result['variance_collapsed'], bool)
+
+    def test_check_collapse_variance_collapse(self, test_device):
+        '''Test detection of variance collapse.'''
+        stats = EmbeddingStatistics()
+        # Create collapsed embeddings (all very similar)
+        collapsed = torch.ones(10, 64, device=test_device) * 0.5
+        collapsed += torch.randn(10, 64, device=test_device) * 0.0001  # Very small variance
+
+        result = stats.check_collapse(collapsed, variance_threshold=0.001)
+        assert result['variance_collapsed'] is True
+        assert result['any_collapse'] is True
+
+    def test_check_collapse_norm_collapse(self, test_device):
+        '''Test detection of norm collapse.'''
+        stats = EmbeddingStatistics()
+        # Create embeddings with very similar norms
+        collapsed = torch.randn(10, 64, device=test_device)
+        collapsed = collapsed / torch.norm(collapsed, dim=1, keepdim=True) * 1.0  # All norm = 1.0
+
+        result = stats.check_collapse(collapsed, norm_cv_threshold=0.05)
+        # Should detect norm collapse (all norms are identical)
+        assert result['norm_collapsed'] is True
+
+    def test_check_collapse_distance_collapse(self, test_device):
+        '''Test detection of distance collapse.'''
+        stats = EmbeddingStatistics()
+        # Create embeddings that are all very close to each other
+        center = torch.randn(1, 64, device=test_device)
+        collapsed = center + torch.randn(
+            10, 64, device=test_device
+        ) * 0.0001  # Even smaller variance
+
+        result = stats.check_collapse(collapsed, distance_cv_threshold=0.05)
+        # Should detect distance collapse when all points are very close
+        assert result['distance_collapsed'] is True or result['variance_collapsed'] is True
+        assert result['any_collapse'] is True
+
+    def test_check_collapse_actual_values(self, sample_embeddings):
+        '''Test that collapse check returns actual values for debugging.'''
+        stats = EmbeddingStatistics()
+        result = stats.check_collapse(sample_embeddings)
+
+        assert 'mean_variance' in result
+        assert 'norm_cv' in result
+        assert 'distance_cv' in result
+        assert 'norm_mean' in result
+        assert 'norm_std' in result
+        assert 'distance_mean' in result
+        assert 'distance_std' in result
+
+        # All should be numeric values
+        assert isinstance(result['mean_variance'], float)
+        assert isinstance(result['norm_cv'], float)
+
+# -------------------------------------------------------------------------------------------------
+# NAICSEvaluationRunner Tests
+# -------------------------------------------------------------------------------------------------
+
+@pytest.mark.unit
+class TestNAICSEvaluationRunner:
+    '''Test suite for NAICSEvaluationRunner.'''
+
+    @pytest.fixture
+    def mock_model(self, test_device):
+        '''Create a mock NAICSContrastiveModel.'''
+        from unittest.mock import MagicMock
+
+        model = MagicMock()
+        model.device = test_device
+        return model
+
+    def test_init(self, mock_model):
+        '''Test runner initialization.'''
+        runner = NAICSEvaluationRunner(mock_model)
+        assert runner.model == mock_model
+        assert runner.embedding_eval is not None
+        assert runner.retrieval_metrics is not None
+        assert runner.hierarchy_metrics is not None
+        assert runner.embedding_stats is not None
+
+    def test_evaluate_basic(self, mock_model, sample_embeddings):
+        '''Test basic evaluation without optional inputs.'''
+        runner = NAICSEvaluationRunner(mock_model)
+        results = runner.evaluate(sample_embeddings)
+
+        assert 'statistics' in results
+        assert 'collapse_check' in results
+        assert 'cophenetic_correlation' not in results  # Not provided
+        assert 'retrieval' not in results  # Not provided
+
+    def test_evaluate_with_tree_distances(
+        self, mock_model, sample_embeddings, sample_tree_distances
+    ):
+        '''Test evaluation with tree distances.'''
+        runner = NAICSEvaluationRunner(mock_model)
+        results = runner.evaluate(sample_embeddings, tree_distances=sample_tree_distances)
+
+        assert 'statistics' in results
+        assert 'collapse_check' in results
+        assert 'cophenetic_correlation' in results
+        assert 'spearman_correlation' in results
+        assert 'distortion' in results
+
+    def test_evaluate_with_relevance(
+        self, mock_model, sample_embeddings, sample_ground_truth_relevance
+    ):
+        '''Test evaluation with ground truth relevance.'''
+        runner = NAICSEvaluationRunner(mock_model)
+        results = runner.evaluate(
+            sample_embeddings, ground_truth_relevance=sample_ground_truth_relevance
         )
 
-        result = metrics.ndcg_ranking(tree_distances * 2.0, tree_distances, k_values=[2, 3])
+        assert 'statistics' in results
+        assert 'retrieval' in results
+        assert 'precision@5' in results['retrieval']
+        assert 'recall@5' in results['retrieval']
+        assert 'map' in results['retrieval']
 
-        assert set(result) == {'ndcg@2', 'ndcg@2_n_queries', 'ndcg@3', 'ndcg@3_n_queries'}
-        for k in [2, 3]:
-            assert isinstance(result[f'ndcg@{k}'], torch.Tensor)
-            assert result[f'ndcg@{k}'].item() == 0.0
-            assert result[f'ndcg@{k}_n_queries'] == 0
-
-    def test_ndcg_ranking_counts_only_the_anchors_it_keeps(self, test_device):
-        '''An anchor with fewer valid codes than max(k_values) is skipped at every k, and the
-        queries counted are the anchors kept.'''
-        metrics = HierarchyMetrics()
-        # Anchor 0's codes 1 and 2 lie below min_distance (0.1), so it has 1 valid code, fewer than
-        # max(k_values) = 2; anchors 1 and 2 have exactly 2, and anchor 3 has 3
-        tree_distances = torch.tensor(
-            [
-                [0.0, 0.05, 0.05, 2.0],
-                [0.05, 0.0, 1.0, 2.0],
-                [0.05, 1.0, 0.0, 2.0],
-                [2.0, 2.0, 2.0, 0.0],
-            ],
-            device=test_device,
+    def test_evaluate_full(
+        self,
+        mock_model,
+        sample_embeddings,
+        sample_tree_distances,
+        sample_ground_truth_relevance,
+    ):
+        '''Test full evaluation with all inputs.'''
+        runner = NAICSEvaluationRunner(mock_model)
+        results = runner.evaluate(
+            sample_embeddings,
+            tree_distances=sample_tree_distances,
+            ground_truth_relevance=sample_ground_truth_relevance,
+            k_values=[5, 10],
         )
 
-        # Embedding distances proportional to the tree's rank each kept anchor's codes perfectly
-        result = metrics.ndcg_ranking(tree_distances * 2.0, tree_distances, k_values=[1, 2])
+        assert 'statistics' in results
+        assert 'collapse_check' in results
+        assert 'cophenetic_correlation' in results
+        assert 'spearman_correlation' in results
+        assert 'distortion' in results
+        assert 'retrieval' in results
+        assert 'precision@5' in results['retrieval']
+        assert 'precision@10' in results['retrieval']
+        assert 'recall@5' in results['retrieval']
+        assert 'recall@10' in results['retrieval']
+        assert 'map' in results['retrieval']
 
-        for k in [1, 2]:
-            assert result[f'ndcg@{k}'].item() == pytest.approx(1.0)
-            assert result[f'ndcg@{k}_n_queries'] == 3
+    def test_evaluate_custom_k_values(
+        self, mock_model, sample_embeddings, sample_ground_truth_relevance
+    ):
+        '''Test evaluation with custom k values.'''
+        runner = NAICSEvaluationRunner(mock_model)
+        results = runner.evaluate(
+            sample_embeddings,
+            ground_truth_relevance=sample_ground_truth_relevance,
+            k_values=[3, 7, 15]
+        )
+
+        assert 'precision@3' in results['retrieval']
+        assert 'precision@7' in results['retrieval']
+        assert 'precision@15' in results['retrieval']
+        assert 'recall@3' in results['retrieval']
+        assert 'recall@7' in results['retrieval']
+        assert 'recall@15' in results['retrieval']
 
 # -------------------------------------------------------------------------------------------------
 # Level Consistency Tests (Per-level embedding quality)
@@ -320,10 +673,36 @@ class TestLevelConsistency:
             6: torch.rand(25, 25, device=test_device) * 6.0,
         }
 
+    def test_level_consistency_statistics_per_level(self, level_embeddings):
+        '''Test that statistics can be computed for each hierarchy level.'''
+        stats = EmbeddingStatistics()
+
+        level_stats = {}
+        for level, embeddings in level_embeddings.items():
+            level_stats[level] = stats.compute_statistics(embeddings)
+
+        # Each level should have valid statistics
+        for level in [2, 3, 4, 5, 6]:
+            assert level in level_stats
+            assert 'mean_norm' in level_stats[level]
+            assert 'mean_pairwise_distance' in level_stats[level]
+            assert level_stats[level]['mean_norm'] > 0
+
+    def test_level_consistency_no_collapse_per_level(self, level_embeddings):
+        '''Test that no level has collapsed embeddings.'''
+        stats = EmbeddingStatistics()
+
+        for level, embeddings in level_embeddings.items():
+            result = stats.check_collapse(embeddings)
+            # Random embeddings should not be collapsed
+            assert 'any_collapse' in result
+            # Note: actual collapse detection depends on thresholds
+
     def test_level_consistency_hierarchy_metrics_per_level(
         self, level_embeddings, level_tree_distances
     ):
         '''Test hierarchy preservation metrics for each level.'''
+        evaluator = EmbeddingEvaluator()
         hierarchy_metrics = HierarchyMetrics()
 
         for level in [2, 3, 4, 5, 6]:
@@ -334,7 +713,7 @@ class TestLevelConsistency:
             tree_dists = (tree_dists + tree_dists.t()) / 2
             tree_dists.fill_diagonal_(0.0)
 
-            emb_distances = torch.cdist(embeddings, embeddings)
+            emb_distances = evaluator.compute_pairwise_distances(embeddings, metric='euclidean')
             result = hierarchy_metrics.cophenetic_correlation(
                 emb_distances, tree_dists, min_distance=0.05
             )
@@ -347,3 +726,86 @@ class TestLevelConsistency:
                 assert -1.0 <= corr.item() <= 1.0
             else:
                 assert -1.0 <= corr <= 1.0
+
+    def test_level_consistency_distance_properties(self, level_embeddings):
+        '''Test that distance properties are consistent across levels.'''
+        stats = EmbeddingStatistics()
+
+        level_distance_stats = {}
+        for level, embeddings in level_embeddings.items():
+            emb_stats = stats.compute_statistics(embeddings)
+            level_distance_stats[level] = {
+                'mean_dist': emb_stats['mean_pairwise_distance'].item(),
+                'std_dist': emb_stats['std_pairwise_distance'].item(),
+            }
+
+        # All levels should have positive mean distances
+        for level in [2, 3, 4, 5, 6]:
+            assert level_distance_stats[level]['mean_dist'] > 0
+
+    def test_level_consistency_norm_distribution(self, level_embeddings):
+        '''Test that norm distributions are reasonable across levels.'''
+        stats = EmbeddingStatistics()
+
+        for level, embeddings in level_embeddings.items():
+            level_stats = stats.compute_statistics(embeddings)
+
+            # Norms should be positive
+            assert level_stats['min_norm'] >= 0
+            assert level_stats['max_norm'] >= level_stats['min_norm']
+
+            # Coefficient of variation of norms (std/mean) should be reasonable
+            mean_norm = level_stats['mean_norm'].item()
+            std_norm = level_stats['std_norm'].item()
+            if mean_norm > 0:
+                cv = std_norm / mean_norm
+                # CV should be in reasonable range for random embeddings
+                assert cv >= 0
+
+    def test_level_consistency_retrieval_metrics(self, level_embeddings, test_device):
+        '''Test retrieval metrics can be computed for each level.'''
+        evaluator = EmbeddingEvaluator()
+        retrieval = RetrievalMetrics()
+
+        for level, embeddings in level_embeddings.items():
+            n = embeddings.shape[0]
+            distances = evaluator.compute_pairwise_distances(embeddings, metric='euclidean')
+
+            # Create mock relevance (first k items are relevant to each other)
+            k = min(3, n // 2)
+            relevance = torch.zeros(n, n, device=test_device)
+            relevance[:k, :k] = 1.0
+            relevance.fill_diagonal_(0.0)
+
+            # Compute MAP
+            map_score = retrieval.mean_average_precision(distances, relevance)
+            assert map_score >= 0.0 and map_score <= 1.0
+
+    def test_level_consistency_cross_level_coherence(self, test_device):
+        '''Test that embeddings from different levels maintain coherent relationships.
+
+        Parent codes should generally be closer to their children than to
+        codes from different branches in a well-trained embedding space.
+        '''
+        torch.manual_seed(42)
+        evaluator = EmbeddingEvaluator()
+
+        # Create parent and child embeddings with expected relationship
+        # Parent embedding
+        parent = torch.randn(1, 128, device=test_device)
+        # Child embeddings (similar to parent with some noise)
+        children = parent + torch.randn(3, 128, device=test_device) * 0.5
+        # Unrelated codes (different random embeddings)
+        unrelated = torch.randn(3, 128, device=test_device) * 2.0
+
+        all_embeddings = torch.cat([parent, children, unrelated], dim=0)
+        distances = evaluator.compute_pairwise_distances(all_embeddings, metric='euclidean')
+
+        # Distance from parent (idx 0) to children (idx 1,2,3) should generally be
+        # smaller than to unrelated (idx 4,5,6)
+        parent_to_children = distances[0, 1:4].mean()
+        parent_to_unrelated = distances[0, 4:7].mean()
+
+        # In a well-structured embedding, children should be closer
+        # (with high probability given our construction)
+        assert parent_to_children < parent_to_unrelated

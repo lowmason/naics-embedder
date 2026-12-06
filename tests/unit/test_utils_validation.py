@@ -6,9 +6,9 @@ from naics_embedder.utils.config import Config, TokenizationConfig
 from naics_embedder.utils.validation import (
     ValidationError,
     require_valid_config,
-    require_valid_supervision_bundle,
     validate_data_paths,
     validate_descriptions_schema,
+    validate_distances_schema,
     validate_tokenization_cache,
     validate_training_config,
 )
@@ -20,9 +20,16 @@ def _touch(path):
 
 @pytest.mark.unit
 def test_validate_data_paths_all_present(tmp_path):
-    # The descriptions are the one data path: structural facts come from the bundle
     cfg = Config()
-    cfg.data_loader.streaming.descriptions_parquet = _touch(tmp_path / 'descriptions.parquet')
+    streaming = cfg.data_loader.streaming
+    streaming.descriptions_parquet = _touch(tmp_path / 'descriptions.parquet')
+    streaming.distances_parquet = _touch(tmp_path / 'distances.parquet')
+    streaming.distance_matrix_parquet = _touch(tmp_path / 'distance_matrix.parquet')
+    streaming.relations_parquet = _touch(tmp_path / 'relations.parquet')
+    triplets_dir = tmp_path / 'triplets'
+    triplets_dir.mkdir()
+    (triplets_dir / 'batch.parquet').write_text('rows')
+    streaming.triplets_parquet = str(triplets_dir)
 
     result = validate_data_paths(cfg)
     assert result.valid
@@ -56,21 +63,15 @@ def test_validate_descriptions_schema_success(tmp_path):
     assert result.valid
 
 @pytest.mark.unit
-def test_validate_descriptions_schema_missing_column(tmp_path):
-    path = tmp_path / 'descriptions.parquet'
-    pl.DataFrame({
-        'index': [0],
-        'code': ['11'],
-        'level': [2],
-        'title': ['Manufacturing'],
-    }).write_parquet(path)
+def test_validate_distances_schema_missing_column(tmp_path):
+    path = tmp_path / 'distances.parquet'
+    pl.DataFrame({'idx_i': [0], 'idx_j': [1]}).write_parquet(path)
     cfg = Config()
-    cfg.data_loader.streaming.descriptions_parquet = str(path)
+    cfg.data_loader.streaming.distances_parquet = str(path)
 
-    result = validate_descriptions_schema(cfg)
+    result = validate_distances_schema(cfg)
     assert result.valid is False
-    # The bracketed list names only what is missing; the message's Expected list names every column
-    assert any("missing columns: ['description']" in err for err in result.errors)
+    assert any('missing columns' in err for err in result.errors)
 
 @pytest.mark.unit
 def test_validate_tokenization_cache_missing_returns_warning(tmp_path):
@@ -118,60 +119,3 @@ def test_require_valid_config_raises_validation_error(tmp_path):
     cfg.data_loader.streaming.descriptions_parquet = str(tmp_path / 'missing.parquet')
     with pytest.raises(ValidationError):
         require_valid_config(cfg)
-
-# -------------------------------------------------------------------------------------------------
-# Repaired Stage-3 supervision gate
-# -------------------------------------------------------------------------------------------------
-
-@pytest.fixture
-def production_bundle(hierarchy_manifest):
-    '''The hierarchy's bundle, built by the production path.'''
-
-    return hierarchy_manifest
-
-def _repaired_cfg(manifest_path, descriptions_path) -> Config:
-    cfg = Config()
-    cfg.supervision.manifest_path = str(manifest_path) if manifest_path else None
-    cfg.data_loader.streaming.descriptions_parquet = str(descriptions_path)
-    return cfg
-
-@pytest.mark.unit
-def test_supervision_gate_requires_a_manifest_in_repaired_mode(hierarchy_descriptions_parquet):
-    cfg = _repaired_cfg(None, hierarchy_descriptions_parquet)
-
-    with pytest.raises(ValidationError, match='supervision.manifest_path') as excinfo:
-        require_valid_supervision_bundle(cfg)
-
-    assert any('naics-embedder data supervision' in step for step in excinfo.value.remediation)
-
-@pytest.mark.unit
-def test_supervision_gate_returns_the_validated_bundle(
-    production_bundle, hierarchy_descriptions_parquet
-):
-    cfg = _repaired_cfg(production_bundle, hierarchy_descriptions_parquet)
-
-    bundle = require_valid_supervision_bundle(cfg)
-
-    assert bundle is not None
-    assert bundle.manifest_path == production_bundle.resolve()
-
-@pytest.mark.unit
-def test_supervision_gate_rejects_other_descriptions(
-    tmp_path, production_bundle, hierarchy_descriptions
-):
-    other = tmp_path / 'other_descriptions.parquet'
-    hierarchy_descriptions.head(5).write_parquet(other)
-    cfg = _repaired_cfg(production_bundle, other)
-
-    with pytest.raises(ValidationError, match='does not match the supervision bundle'):
-        require_valid_supervision_bundle(cfg)
-
-@pytest.mark.unit
-def test_supervision_gate_rejects_a_tampered_bundle(
-    production_bundle, hierarchy_descriptions_parquet
-):
-    (production_bundle.parent / 'naics_codebook.parquet').write_bytes(b'tampered')
-    cfg = _repaired_cfg(production_bundle, hierarchy_descriptions_parquet)
-
-    with pytest.raises(ValueError):
-        require_valid_supervision_bundle(cfg)
