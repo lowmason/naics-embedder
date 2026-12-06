@@ -20,11 +20,9 @@ from pytorch_lightning import seed_everything
 from torch_geometric.nn import MessagePassing
 from torch_geometric.utils import softmax
 
-from naics_embedder.graph_model.curriculum.preprocess_curriculum import resolve_graph_config
 from naics_embedder.graph_model.dataloader.hgcn_datamodule import HGCNDataModule
 from naics_embedder.losses.level_radius import level_radius_loss
 from naics_embedder.metrics import (
-    STRUCTURAL_SPEARMAN_KEY,
     EmbeddingEvaluator,
     HierarchyMetrics,
     compute_hierarchy_retrieval_metrics,
@@ -32,15 +30,10 @@ from naics_embedder.metrics import (
     compute_validation_metrics,
 )
 from naics_embedder.text_model.hyperbolic import LorentzOps
-from naics_embedder.utils.config import GraphConfig, apply_local_config
+from naics_embedder.utils.config import GraphConfig
 from naics_embedder.utils.distance_matrix import load_distance_submatrix
 from naics_embedder.utils.naics_hierarchy import NaicsHierarchy, load_naics_hierarchy
-from naics_embedder.utils.utilities import (
-    STAGE3_EMBEDDING_PREFIX,
-    STAGE4_EMBEDDING_PREFIX,
-    setup_directory,
-    sorted_embedding_columns,
-)
+from naics_embedder.utils.utilities import setup_directory
 
 logger = logging.getLogger(__name__)
 
@@ -326,6 +319,9 @@ class HGCNLightningModule(pyl.LightningModule):
             ]
         )
         self._ndcg_k_values = self._normalize_ndcg_k_values(cfg.ndcg_k_values)
+        self._primary_ndcg = (
+            10 if 10 in self._ndcg_k_values else self._ndcg_k_values[len(self._ndcg_k_values) // 2]
+        )
         self.node_codes = self._extract_node_codes(node_metadata)
         distance_tensor = self._load_tree_distance_tensor(self.node_codes)
         if distance_tensor is not None:
@@ -350,7 +346,7 @@ class HGCNLightningModule(pyl.LightningModule):
                     'NAICS relations parquet not found at %s; hierarchy diagnostics disabled',
                     relations_path,
                 )
-        self._full_val_metrics: Dict[str, Union[float, int, str, None]] = {}
+        self._full_val_metrics: Dict[str, float] = {}
         self._full_eval_done = False
 
     def _current_temperature(self) -> float:
@@ -360,8 +356,8 @@ class HGCNLightningModule(pyl.LightningModule):
         epoch = min(self.current_epoch, self.cfg.num_epochs - 1)
         progress = epoch / (self.cfg.num_epochs - 1)
         return float(
-            self.cfg.temperature_start
-            + progress * (self.cfg.temperature_end - self.cfg.temperature_start)
+            self.cfg.temperature_start + progress *
+            (self.cfg.temperature_end - self.cfg.temperature_start)
         )
 
     def _current_lr(self) -> float:
@@ -431,14 +427,10 @@ class HGCNLightningModule(pyl.LightningModule):
         self._train_level.clear()
         self._train_w_triplet.clear()
         self._train_w_level.clear()
-        self._val_epoch_metrics.clear()
-        self._full_val_metrics.clear()
 
     def _load_curriculum_thresholds(self, cfg: GraphConfig) -> Dict[str, Any]:
-        if cfg.difficulty_thresholds_path:
-            thresholds_path = Path(cfg.difficulty_thresholds_path)
-        else:
-            thresholds_path = Path(cfg.curriculum_cache_dir) / 'difficulty_thresholds.json'
+        cache_dir = Path(cfg.curriculum_cache_dir)
+        thresholds_path = cache_dir / 'difficulty_thresholds.json'
         if not thresholds_path.exists():
             return {}
 
@@ -860,8 +852,8 @@ class HGCNLightningModule(pyl.LightningModule):
         step = int(getattr(self, 'global_step', 0))
         return (step % self.cfg.full_eval_frequency) == 0
 
-    def _compute_full_validation_metrics(self, embeddings: torch.Tensor) -> Optional[Dict[
-        str, Union[torch.Tensor, int, str, None]]]:
+    def _compute_full_validation_metrics(self, embeddings: torch.Tensor
+                                         ) -> Optional[Dict[str, torch.Tensor]]:
         if (
             self.tree_distances is None or self.embedding_evaluator is None
             or self.hierarchy_metrics is None
@@ -878,35 +870,34 @@ class HGCNLightningModule(pyl.LightningModule):
                 emb_dists = evaluator.compute_pairwise_distances(
                     embeddings.detach(), metric='lorentz', curvature=1.0
                 )
-        except RuntimeError as err:
-            logger.warning('Skipping hierarchy metrics due to runtime error: %s', err)
-            return None
+                tree_dists = self.tree_distances
+                if emb_dists.shape != tree_dists.shape:
+                    logger.warning(
+                        'Skipping hierarchy metrics: embedding distance shape %s != '
+                        'tree distance shape %s',
+                        emb_dists.shape,
+                        tree_dists.shape,
+                    )
+                    return None
 
-        tree_dists = self.tree_distances
-        spearman = hierarchy.spearman_correlation(emb_dists, tree_dists)
-        try:
-            with torch.no_grad():
                 cophenetic = hierarchy.cophenetic_correlation(emb_dists, tree_dists)
+                spearman = hierarchy.spearman_correlation(emb_dists, tree_dists)
                 ndcg = hierarchy.ndcg_ranking(emb_dists, tree_dists, k_values=self._ndcg_k_values)
                 distortion = hierarchy.distortion(emb_dists, tree_dists)
         except RuntimeError as err:
             logger.warning('Skipping hierarchy metrics due to runtime error: %s', err)
             return None
 
-        metrics: Dict[str, Union[torch.Tensor, int, str, None]] = {
-            STRUCTURAL_SPEARMAN_KEY: (
-                spearman['correlation'] if spearman['status'] == 'defined' else None
-            ),
-            f'{STRUCTURAL_SPEARMAN_KEY}_n_pairs': spearman['n_pairs'],
-            f'{STRUCTURAL_SPEARMAN_KEY}_n_total': spearman['n_total'],
-            f'{STRUCTURAL_SPEARMAN_KEY}_status': spearman['status'],
-            f'{STRUCTURAL_SPEARMAN_KEY}_reason': spearman['reason'],
-            f'{STRUCTURAL_SPEARMAN_KEY}_definition': spearman['definition'],
-        }
+        metrics: Dict[str, torch.Tensor] = {}
         cophenetic_corr = cast(torch.Tensor, cophenetic['correlation'])
         metrics['cophenetic_correlation'] = cophenetic_corr.detach()
         metrics['cophenetic_n_pairs'] = torch.tensor(
-            float(cophenetic['n_pairs']), device=cophenetic_corr.device
+            float(cophenetic['n_pairs']), device=metrics['cophenetic_correlation'].device
+        )
+        spearman_corr = cast(torch.Tensor, spearman['correlation'])
+        metrics['spearman_correlation'] = spearman_corr.detach()
+        metrics['spearman_n_pairs'] = torch.tensor(
+            float(spearman['n_pairs']), device=metrics['spearman_correlation'].device
         )
 
         for key, value in distortion.items():
@@ -917,7 +908,7 @@ class HGCNLightningModule(pyl.LightningModule):
             metrics[f'ndcg@{k}'] = ndcg_value.detach()
             n_queries = ndcg.get(f'ndcg@{k}_n_queries', 0)
             metrics[f'ndcg@{k}_n_queries'] = torch.tensor(
-                float(n_queries), device=ndcg_value.device
+                float(n_queries), device=metrics[f'ndcg@{k}'].device
             )
 
         if (
@@ -984,9 +975,14 @@ class HGCNLightningModule(pyl.LightningModule):
         metrics_tensor = cast(Dict[str, torch.Tensor], metrics)
         metrics_tensor['triplet_loss'] = val_triplet_loss
 
-        # Req 6: structural statistics are logged for the record, never shown as a headline
         for name, value in metrics_tensor.items():
-            self.log(f'val/{name}', value, on_step=False, on_epoch=True)
+            self.log(
+                f'val/{name}',
+                value,
+                on_step=False,
+                on_epoch=True,
+                prog_bar=(name == 'relation_accuracy'),
+            )
 
         # metrics contains Tensors when as_tensors=True, but we defensively handle floats
         processed_metrics: Dict[str, float] = {}
@@ -1003,19 +999,23 @@ class HGCNLightningModule(pyl.LightningModule):
             if full_metrics:
                 self._full_eval_done = True
                 for name, value in full_metrics.items():
-                    history_key = f'val_{name}'
-                    if value is None or isinstance(value, str):
-                        self._full_val_metrics[history_key] = value
-                        continue
-                    tensor_value = (
+                    tensor_value: torch.Tensor = (
                         value if isinstance(value, torch.Tensor) else torch.tensor(
                             value, device=self.device
                         )
                     )
-                    self.log(f'val/{name}', tensor_value, on_step=False, on_epoch=True)
-                    self._full_val_metrics[history_key] = (
-                        float(value.detach().cpu()) if isinstance(value, torch.Tensor) else value
+                    should_prog_bar = (
+                        name == 'cophenetic_correlation' or name == f'ndcg@{self._primary_ndcg}'
                     )
+                    self.log(
+                        f'val/{name}',
+                        tensor_value,
+                        on_step=False,
+                        on_epoch=True,
+                        prog_bar=should_prog_bar,
+                    )
+                    scalar_value = float(tensor_value.detach().cpu())
+                    self._full_val_metrics[f'val_{name}'] = scalar_value
 
     def on_train_epoch_end(self) -> None:
         if not self._train_losses:
@@ -1035,18 +1035,9 @@ class HGCNLightningModule(pyl.LightningModule):
             epoch_stats['w_level'] = float(np.mean(self._train_w_level))
 
         self.history.append(epoch_stats)
-        self._update_validation_history()
 
     def on_validation_epoch_end(self) -> None:
-        self._update_validation_history()
-
-    def _update_validation_history(self) -> None:
-        # During fit, validation finishes before the current training history row exists.
-        if (
-            not self._val_epoch_metrics or not self.history or self.history[-1]['epoch'] != int(
-                self.current_epoch + 1
-            )
-        ):
+        if not self._val_epoch_metrics or not self.history:
             return
 
         avg_metrics = {
@@ -1093,20 +1084,8 @@ class HGCNLightningModule(pyl.LightningModule):
         }
 
     def get_final_embeddings(self) -> torch.Tensor:
-        '''
-        Compute export embeddings with dropout disabled.
-
-        Lightning leaves the module in training mode after ``fit``, so the pass runs in eval mode
-        and then restores each submodule's prior mode.
-        '''
-        modes = {module: module.training for module in self.modules()}
-        self.eval()
-        try:
-            with torch.no_grad():
-                final_emb = self.forward()
-        finally:
-            for module, training in modes.items():
-                module.training = training
+        with torch.no_grad():
+            final_emb = self.forward()
         return final_emb.detach().cpu()
 
     def export_history(self) -> List[Dict[str, Any]]:
@@ -1116,31 +1095,25 @@ class HGCNLightningModule(pyl.LightningModule):
 # IO helpers
 # -------------------------------------------------------------------------------------------------
 
-def load_embeddings(
-    parquet_path: str,
-    device: torch.device,
-    *,
-    embedding_prefix: str = STAGE3_EMBEDDING_PREFIX,
-) -> Tuple[torch.Tensor, torch.Tensor, pl.DataFrame]:
+def load_embeddings(parquet_path: str,
+                    device: torch.device) -> Tuple[torch.Tensor, torch.Tensor, pl.DataFrame]:
     '''
     Load hyperbolic embeddings from parquet file.
 
-    Args:
-        parquet_path: Parquet with a ``level`` column and ``{embedding_prefix}{i}`` columns
-        device: Device for the returned tensors
-        embedding_prefix: Embedding column prefix, ``STAGE3_EMBEDDING_PREFIX`` for Stage 3
-            exports or ``STAGE4_EMBEDDING_PREFIX`` for HGCN output
-
-    Returns:
-        Embeddings in numeric column-suffix order, levels, and the full DataFrame
+    Expects columns prefixed with 'hyp_e' (e.g., hyp_e0, hyp_e1, ...) for embeddings.
     '''
     df = pl.read_parquet(parquet_path)
 
-    embedding_cols = sorted_embedding_columns(df.columns, embedding_prefix)
+    # Find embedding columns (hyp_e* pattern) and enforce a deterministic order
+    embedding_cols = [col for col in df.columns if col.startswith('hyp_e')]
     if not embedding_cols:
-        raise ValueError(
-            f'No embedding columns found (expected {embedding_prefix}* pattern) in {parquet_path}'
-        )
+        raise ValueError(f'No embedding columns found (expected hyp_e* pattern) in {parquet_path}')
+
+    embedding_cols = sorted(
+        embedding_cols,
+        key=lambda name: int(name.replace('hyp_e', ''))
+        if name.replace('hyp_e', '').isdigit() else name,
+    )
 
     emb = df.select(embedding_cols).to_torch(dtype=pl.Float32).to(device)
 
@@ -1229,8 +1202,8 @@ def save_outputs(
 
     base = orig_df.select('index', 'level', 'code')
 
-    emb_schema = {f'{STAGE4_EMBEDDING_PREFIX}{i}': pl.Float64 for i in range(emb_np.shape[1])}
-    emb_df = pl.DataFrame(emb_np, schema=emb_schema, orient='row')
+    emb_schema = {f'hgcn_e{i}': pl.Float64 for i in range(emb_np.shape[1])}
+    emb_df = pl.DataFrame(emb_np, schema=emb_schema)
 
     result_df = base.hstack(emb_df)
 
@@ -1286,10 +1259,9 @@ def save_outputs(
 # Main
 # -------------------------------------------------------------------------------------------------
 
-def main(config_file: str = 'conf/graph.yaml') -> None:
+def main(config_file: str = 'conf/config.yaml') -> None:
     '''Main entry point for single-stage HGCN training via PyTorch Lightning.'''
-    # This machine's manifest from gitignored conf/local.yaml, before the bundle resolves paths
-    base_cfg = resolve_graph_config(apply_local_config(GraphConfig.from_yaml(config_file)))
+    base_cfg = GraphConfig.from_yaml(config_file)
     outdir = setup_directory(base_cfg.output_dir)
 
     print('=' * 80)

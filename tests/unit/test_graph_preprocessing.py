@@ -20,11 +20,7 @@ from naics_embedder.graph_model.curriculum.preprocess_curriculum import (
     load_node_scores,
     load_relation_types,
     preprocess_curriculum_data,
-    resolve_graph_config,
-    resolve_graph_supervision_paths,
 )
-from naics_embedder.supervision.artifacts import load_validated_bundle
-from naics_embedder.utils.config import GraphConfig
 
 # -------------------------------------------------------------------------------------------------
 # Fixtures
@@ -37,9 +33,8 @@ def sample_graph_data(tmp_path):
     descriptions = pl.DataFrame(
         {
             'index': list(range(10)),
-            'code': [
-                '11', '111', '1111', '11111', '111111', '21', '211', '2111', '21111', '211111'
-            ],
+            'code':
+            ['11', '111', '1111', '11111', '111111', '21', '211', '2111', '21111', '211111'],
             'level': [2, 3, 4, 5, 6, 2, 3, 4, 5, 6],
             'title': [f'Title {i}' for i in range(10)],
         }
@@ -428,85 +423,3 @@ class TestPreprocessCurriculumData:
         assert 'composite' in node_scores
         assert 'relation_types' in relation_types
         assert 'phase1_max_distance' in thresholds
-
-# -------------------------------------------------------------------------------------------------
-# Supervision bundle compatibility
-# -------------------------------------------------------------------------------------------------
-
-def test_graph_preprocessing_resolves_one_bundle_and_rejects_mixed_paths(
-    tmp_path, generated_bundle, build_bundle
-):
-    first = resolve_graph_supervision_paths(generated_bundle)
-    other_manifest = build_bundle(output_root=tmp_path / 'other', bundle_id='bundle-b')
-    other_bundle = load_validated_bundle(other_manifest)
-
-    assert first.distances == load_validated_bundle(generated_bundle).artifact_path('distances')
-    assert first.training_pairs == load_validated_bundle(generated_bundle).artifact_path(
-        'training_pairs'
-    )
-    with pytest.raises(ValueError, match='distances.*bundle-a'):
-        resolve_graph_supervision_paths(
-            generated_bundle,
-            distances_path=other_bundle.artifact_path('distances'),
-        )
-
-def test_graph_config_takes_every_structural_input_from_its_bundle(generated_bundle):
-    bundle = load_validated_bundle(generated_bundle)
-
-    cfg = resolve_graph_config(GraphConfig(supervision_manifest_path=str(generated_bundle)))
-
-    assert cfg.relations_parquet == str(bundle.artifact_path('relations'))
-    assert cfg.training_pairs_path == str(bundle.artifact_path('training_pairs'))
-    assert cfg.distance_matrix_parquet == str(bundle.artifact_path('distance_matrix'))
-    assert cfg.difficulty_thresholds_path == str(bundle.artifact_path('difficulty_thresholds'))
-    assert resolve_graph_config(cfg) == cfg
-
-def test_graph_config_rejects_an_explicit_path_from_another_source(generated_bundle, tmp_path):
-    cfg = GraphConfig(
-        supervision_manifest_path=str(generated_bundle),
-        relations_parquet=str(tmp_path / 'naics_relations.parquet'),
-    )
-
-    with pytest.raises(ValueError, match='relations path does not belong'):
-        resolve_graph_config(cfg)
-
-def test_graph_config_rejects_curriculum_thresholds_from_another_source(generated_bundle, tmp_path):
-    cfg = GraphConfig(
-        supervision_manifest_path=str(generated_bundle),
-        difficulty_thresholds_path=str(tmp_path / 'difficulty_thresholds.json'),
-    )
-
-    with pytest.raises(ValueError, match='difficulty_thresholds path does not belong'):
-        resolve_graph_config(cfg)
-
-def test_graph_config_without_a_manifest_keeps_legacy_paths():
-    cfg = GraphConfig()
-
-    assert resolve_graph_config(cfg) is cfg
-
-def test_preprocessing_reads_relations_distances_and_pairs_from_one_bundle(
-    tmp_path, hierarchy_manifest, hierarchy_descriptions_parquet
-):
-    output_dir = tmp_path / 'curriculum_cache'
-
-    node_scores, relation_types, thresholds = preprocess_curriculum_data(
-        descriptions_parquet=hierarchy_descriptions_parquet,
-        output_dir=str(output_dir),
-        supervision_manifest_path=str(hierarchy_manifest),
-    )
-
-    bundle = load_validated_bundle(hierarchy_manifest)
-    expected = compute_difficulty_thresholds(
-        str(bundle.artifact_path('distances')),
-        str(bundle.artifact_path('training_pairs')),
-    )
-    assert thresholds == expected
-    assert node_scores['composite'].shape[0] == 17
-    assert (output_dir / 'difficulty_thresholds.json').exists()
-    with pytest.raises(ValueError, match='training_pairs path does not belong'):
-        preprocess_curriculum_data(
-            descriptions_parquet=hierarchy_descriptions_parquet,
-            triplets_parquet=str(tmp_path / 'naics_training_pairs'),
-            output_dir=str(output_dir),
-            supervision_manifest_path=str(hierarchy_manifest),
-        )

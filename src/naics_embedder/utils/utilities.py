@@ -3,9 +3,11 @@
 # -------------------------------------------------------------------------------------------------
 
 import logging
+import operator
 import time
+from functools import reduce
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Union
 
 if TYPE_CHECKING:
     import torch
@@ -34,6 +36,82 @@ def make_directories(dir_config: DirConfig = DirConfig()) -> None:
             logging.info(f'  • Created {dir} directory: {dir_path}')
 
     logging.info('\n')
+
+# -------------------------------------------------------------------------------------------------
+# Get relationship mapping
+# -------------------------------------------------------------------------------------------------
+
+def map_relationships(key: Union[str, int]) -> Union[Dict[str, int], Dict[int, str]]:
+    relation_map = [
+        ('child', 1),
+        ('sibling', 2),
+        ('grandchild', 3),
+        ('great-grandchild', 4),
+        ('nephew/niece', 5),
+        ('great-great-grandchild', 6),
+        ('cousin', 7),
+        ('grand-nephew/niece', 8),
+        ('grand-grand-nephew/niece', 9),
+        ('cousin_1_times_removed', 10),
+        ('second_cousin', 11),
+        ('cousin_2_times_removed', 12),
+        ('second_cousin_1_times_removed', 13),
+        ('third_cousin', 14),
+        ('unrelated', 15),
+    ]
+
+    if isinstance(key, str):
+        return {rel: rel_id for rel, rel_id in relation_map}
+    elif isinstance(key, int):
+        return {rel_id: rel for rel, rel_id in relation_map}
+    else:
+        raise ValueError('Key must be either str or int.')
+
+# -------------------------------------------------------------------------------------------------
+# Get relationship
+# -------------------------------------------------------------------------------------------------
+
+def get_relationship(idx_code_i: Union[str, int], idx_code_j: Union[str, int]) -> str:
+    filter_list = []
+    if isinstance(idx_code_i, str):
+        filter_list.append(pl.col('code_i').eq(idx_code_i))
+    else:
+        filter_list.append(pl.col('idx_i').eq(idx_code_i))
+
+    if isinstance(idx_code_j, str):
+        filter_list.append(pl.col('code_j').eq(idx_code_j))
+    else:
+        filter_list.append(pl.col('idx_j').eq(idx_code_j))
+
+    filters = reduce(operator.and_, filter_list)
+
+    return (
+        pl.read_parquet('./data/naics_relations.parquet'
+                        ).filter(filters).select('relation').get_column('relation').item()
+    )
+
+# -------------------------------------------------------------------------------------------------
+# Get distance
+# -------------------------------------------------------------------------------------------------
+
+def get_distance(idx_code_i: Union[str, int], idx_code_j: Union[str, int]) -> float:
+    filter_list = []
+    if isinstance(idx_code_i, str):
+        filter_list.append(pl.col('code_i').eq(idx_code_i))
+    else:
+        filter_list.append(pl.col('idx_i').eq(idx_code_i))
+
+    if isinstance(idx_code_j, str):
+        filter_list.append(pl.col('code_j').eq(idx_code_j))
+    else:
+        filter_list.append(pl.col('idx_j').eq(idx_code_j))
+
+    filters = reduce(operator.and_, filter_list)
+
+    return (
+        pl.read_parquet('./data/naics_distances.parquet'
+                        ).filter(filters).select('distance').get_column('distance').item()
+    )
 
 # -------------------------------------------------------------------------------------------------
 # Indices, codes, and mappings
@@ -195,32 +273,3 @@ def setup_directory(dir_path: str) -> Path:
     path = Path(dir_path)
     path.mkdir(parents=True, exist_ok=True)
     return path
-
-# -------------------------------------------------------------------------------------------------
-# Embedding columns
-# -------------------------------------------------------------------------------------------------
-
-# Embedding column prefixes: Stage 3 exports write hyp_e{i}; HGCN (Stage 4) writes hgcn_e{i}.
-STAGE3_EMBEDDING_PREFIX = 'hyp_e'
-STAGE4_EMBEDDING_PREFIX = 'hgcn_e'
-
-def sorted_embedding_columns(columns: Sequence[str], prefix: str) -> List[str]:
-    '''
-    Select the columns that start with a prefix, sorted into embedding-dimension order.
-
-    Numeric suffixes sort as integers, so ``hyp_e2`` comes before ``hyp_e10``. Non-numeric
-    suffixes sort after all numeric ones, in string order.
-
-    Args:
-        columns: Column names, e.g. ``DataFrame.columns``
-        prefix: Prefix shared by the embedding columns
-
-    Returns:
-        The matching column names, or an empty list if none match
-    '''
-
-    def _sort_key(name: str) -> Tuple[int, Union[int, str]]:
-        suffix = name[len(prefix):]
-        return (0, int(suffix)) if suffix.isdigit() else (1, suffix)
-
-    return sorted((col for col in columns if col.startswith(prefix)), key=_sort_key)

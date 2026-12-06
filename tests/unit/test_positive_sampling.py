@@ -19,7 +19,6 @@ from naics_embedder.data.positive_sampling import (
     _linear_skip,
     build_anchor_list,
     build_taxonomy,
-    create_positive_sampler,
     enumerate_positives,
 )
 
@@ -32,7 +31,8 @@ def sample_descriptions_df():
     '''Create sample NAICS descriptions for testing.'''
     # Includes manufacturing sectors 31-33 (merged) and retail sectors 44-45 (merged)
     data = {
-        'index': list(range(24)),
+        'index':
+        list(range(24)),
         'code': [
             # Sector 31 (merged with 32, 33 -> becomes 31)
             '31',
@@ -154,44 +154,6 @@ def anchors_df(descriptions_parquet):
     '''Build anchors from test descriptions.'''
     return build_anchor_list(descriptions_parquet)
 
-@pytest.fixture
-def mock_codes_parquet(tmp_path):
-    '''Create minimal 6-level NAICS codes for testing.'''
-    data = {
-        'code': [
-            '31',
-            '311',
-            '3111',
-            '31111',
-            '311111',
-            '311112',
-            '32',
-            '321',
-            '3211',
-            '32111',
-            '321111',
-        ],
-        'level': [2, 3, 4, 5, 6, 6, 2, 3, 4, 5, 6],
-        'index': list(range(11)),
-    }
-    df = pl.DataFrame(data)
-    path = tmp_path / 'codes.parquet'
-    df.write_parquet(path)
-    return str(path)
-
-@pytest.fixture
-def mock_relations_parquet(tmp_path):
-    '''Create minimal relations data for sibling sampling.'''
-    data = {
-        'code_i': ['311111', '311112'],
-        'code_j': ['311112', '311111'],
-        'relation_id': [2, 2],  # siblings
-    }
-    df = pl.DataFrame(data)
-    path = tmp_path / 'relations.parquet'
-    df.write_parquet(path)
-    return str(path)
-
 # -------------------------------------------------------------------------------------------------
 # Tests for build_taxonomy()
 # -------------------------------------------------------------------------------------------------
@@ -266,7 +228,8 @@ class TestBuildTaxonomy:
         '''Test that sectors 48, 49 are correctly merged to 48.'''
         df = pl.DataFrame(
             {
-                'index': list(range(10)),
+                'index':
+                list(range(10)),
                 'code': [
                     '48',
                     '481',
@@ -550,30 +513,6 @@ class TestBuildAncestorsLevel:
 class TestBuildSiblings:
     '''Tests for _build_siblings() function.'''
 
-    def test_build_siblings_drops_explicit_exclusions(self, tmp_path, anchors_df):
-        '''A sibling pair that is an explicit exclusion can never become a direct positive.'''
-        path = tmp_path / 'bundle_relations.parquet'
-        pl.DataFrame(
-            {
-                'code_i': ['311111', '311111'],
-                'code_j': ['311112', '311113'],
-                'relation_id': [2, 2],
-                'is_explicit_exclusion': [False, True],
-            }
-        ).write_parquet(path)
-
-        siblings = _build_siblings(str(path), anchors_df)
-        positives = siblings.explode('positive').unnest('positive').get_column('positive')
-
-        assert positives.to_list() == ['311112']
-
-    def test_build_siblings_without_exclusion_columns_keeps_legacy_rows(
-        self, relations_parquet, anchors_df
-    ):
-        siblings = _build_siblings(relations_parquet, anchors_df)
-
-        assert siblings.explode('positive').unnest('positive').height >= 1
-
     def test_build_siblings_filters_relation_id_2(self, relations_parquet, anchors_df):
         '''Test that siblings only include relation_id=2 (sibling) relationships.'''
         siblings = _build_siblings(relations_parquet, anchors_df)
@@ -705,99 +644,6 @@ class TestPositiveSampler:
             assert 'positive_level' in s
             assert 'stratum_id' in s
             assert 'stratum_wgt' in s
-
-# -------------------------------------------------------------------------------------------------
-# Tests for create_positive_sampler() in HGCN's call shape: no codebook
-# -------------------------------------------------------------------------------------------------
-
-@pytest.mark.unit
-class TestCreatePositiveSampler:
-    '''Tests for PositiveSampler class.'''
-
-    def test_sampler_initialization(self, mock_codes_parquet, mock_relations_parquet, monkeypatch):
-        '''PositiveSampler should initialize with anchor list.'''
-        # Mock get_indices_codes
-        code_to_idx = {
-            '31': 0,
-            '311': 1,
-            '3111': 2,
-            '31111': 3,
-            '311111': 4,
-            '311112': 5,
-            '32': 6,
-            '321': 7,
-            '3211': 8,
-            '32111': 9,
-            '321111': 10,
-        }
-        idx_to_code = {v: k for k, v in code_to_idx.items()}
-
-        def mock_get_indices_codes(key):
-            if key == 'code_to_idx':
-                return code_to_idx
-            elif key == 'idx_to_code':
-                return idx_to_code
-            return None
-
-        monkeypatch.setattr(
-            'naics_embedder.data.positive_sampling.get_indices_codes', mock_get_indices_codes
-        )
-
-        sampler = create_positive_sampler(
-            descriptions_parquet=mock_codes_parquet,
-            relations_parquet=mock_relations_parquet,
-            max_per_stratum=4,
-            seed=42,
-        )
-
-        assert len(sampler.anchors) > 0
-
-    def test_sample_positives_returns_list(
-        self, mock_codes_parquet, mock_relations_parquet, monkeypatch
-    ):
-        '''sample_positives should return list of positive dicts.'''
-        code_to_idx = {
-            '31': 0,
-            '311': 1,
-            '3111': 2,
-            '31111': 3,
-            '311111': 4,
-            '311112': 5,
-            '32': 6,
-            '321': 7,
-            '3211': 8,
-            '32111': 9,
-            '321111': 10,
-        }
-        idx_to_code = {v: k for k, v in code_to_idx.items()}
-
-        def mock_get_indices_codes(key):
-            if key == 'code_to_idx':
-                return code_to_idx
-            elif key == 'idx_to_code':
-                return idx_to_code
-            return None
-
-        monkeypatch.setattr(
-            'naics_embedder.data.positive_sampling.get_indices_codes', mock_get_indices_codes
-        )
-
-        sampler = create_positive_sampler(
-            descriptions_parquet=mock_codes_parquet,
-            relations_parquet=mock_relations_parquet,
-            max_per_stratum=4,
-            seed=42,
-        )
-
-        # Sample positives for first anchor
-        if sampler.anchors:
-            positives = sampler.sample_positives(sampler.anchors[0])
-            assert isinstance(positives, list)
-            for p in positives:
-                assert 'positive_idx' in p
-                assert 'positive_code' in p
-                assert 'stratum_id' in p
-                assert 'stratum_wgt' in p
 
 # -------------------------------------------------------------------------------------------------
 # Tests for stratified sampling distribution
@@ -1080,43 +926,3 @@ class TestIntegration:
         # Should have sampled some positives
         if positives_df.height > 0:
             assert len(all_samples) >= 0  # May be empty if anchors don't match
-
-@pytest.mark.unit
-def test_enumerate_positives_uses_a_supplied_codebook(
-    descriptions_parquet, relations_parquet, sample_descriptions_df, monkeypatch
-):
-    '''A supervision-bundle codebook replaces the hard-coded descriptions lookup.'''
-
-    def unexpected(*_args, **_kwargs):
-        raise AssertionError('get_indices_codes must not be used when a codebook is supplied')
-
-    monkeypatch.setattr('naics_embedder.data.positive_sampling.get_indices_codes', unexpected)
-    codes = sample_descriptions_df.get_column('code').to_list()
-    code_to_idx = {code: 1000 + position for position, code in enumerate(codes)}
-
-    result = enumerate_positives(descriptions_parquet, relations_parquet, code_to_idx=code_to_idx)
-
-    assert result.height > 0
-    assert set(result.get_column('anchor_idx').to_list()) <= set(code_to_idx.values())
-    sampler = create_positive_sampler(
-        descriptions_parquet, relations_parquet, code_to_idx=code_to_idx
-    )
-    assert set(sampler.anchors) <= set(code_to_idx.values())
-
-@pytest.mark.unit
-def test_enumerate_positives_drops_the_unary_pairs(
-    descriptions_parquet, relations_parquet, sample_descriptions_df
-):
-    '''A five-digit code and its only six-digit child are never each other's positive (Req 9).'''
-
-    codes = sample_descriptions_df.get_column('code').to_list()
-    code_to_idx = {code: position for position, code in enumerate(codes)}
-
-    result = enumerate_positives(descriptions_parquet, relations_parquet, code_to_idx=code_to_idx)
-    pairs = set(result.select('anchor_code', 'positive_code').iter_rows())
-
-    for parent, child in [('32111', '321111'), ('33111', '331111'), ('44111', '441111')]:
-        assert (parent, child) not in pairs
-        assert (child, parent) not in pairs
-    # '31111' has two six-digit children, so both stay its positives
-    assert {('31111', '311111'), ('31111', '311112')} <= pairs

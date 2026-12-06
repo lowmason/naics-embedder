@@ -9,37 +9,23 @@ Tests cover:
 - get_tokens utility function
 '''
 
-import json
 from pathlib import Path
 from unittest.mock import patch
 
 import polars as pl
 import pytest
 import torch
-from transformers import AutoTokenizer
 
-from naics_embedder.panels import window_summaries
-from naics_embedder.panels.window_summaries import SummariesPin, summaries_identity, text_sha256
 from naics_embedder.text_model.dataloader.tokenization_cache import (
     _acquire_lock,
     _build_tokenization_cache,
     _load_tokenization_cache,
     _release_lock,
     _save_tokenization_cache,
-    _write_cache_sidecar,
     get_tokens,
-    load_verified_tokenization_cache,
     tokenization_cache,
 )
-from naics_embedder.text_model.fields import tokenize_field
 from naics_embedder.utils.config import TokenizationConfig
-from tests.fixtures.window_summaries import pin_artifact
-
-FINGERPRINTS = {'description_fingerprint': 'd' * 64, 'codebook_fingerprint': 'c' * 64}
-
-def _write_matching_sidecar(cfg: TokenizationConfig) -> None:
-    '''Record the sidecar a completed build for FINGERPRINTS would have written.'''
-    _write_cache_sidecar(cfg, **FINGERPRINTS)
 
 # -------------------------------------------------------------------------------------------------
 # Fixtures
@@ -156,11 +142,8 @@ class TestBuildTokenizationCache:
         assert 'attention_mask' in title_dict
         title_input_ids = title_dict['input_ids']  # type: ignore
         desc_input_ids = desc_dict['input_ids']  # type: ignore
-        # Every channel at the window, titles included
-        assert title_input_ids.shape == (128, )
+        assert title_input_ids.shape == (24, )
         assert desc_input_ids.shape == (128, )
-        assert title_dict['present'] is True
-        assert item['excluded']['present'] is False  # type: ignore
 
     def test_build_tokenization_cache_empty_text(self, tmp_path):
         '''Test building cache with empty text fields.'''
@@ -180,11 +163,8 @@ class TestBuildTokenizationCache:
         cache = _build_tokenization_cache(str(path), 'sentence-transformers/all-MiniLM-L6-v2', 128)
 
         assert len(cache) == 1
+        # Empty text should be replaced with [EMPTY]
         assert cache[0]['code'] == '311111'
-        # A blank channel is absent: [CLS] [SEP] only, never a placeholder text
-        for channel in ('title', 'description', 'excluded', 'examples'):
-            assert cache[0][channel]['present'] is False  # type: ignore
-            assert int(cache[0][channel]['attention_mask'].sum()) == 2  # type: ignore
 
     def test_build_tokenization_cache_max_length(self, sample_descriptions_parquet):
         '''Test cache building respects max_length.'''
@@ -199,38 +179,6 @@ class TestBuildTokenizationCache:
         desc_attention_mask = desc_dict['attention_mask']  # type: ignore
         assert desc_input_ids.shape == (64, )
         assert desc_attention_mask.shape == (64, )
-
-    def test_null_channels_are_absent(self, tmp_path):
-        '''A null channel is encoded like a blank one and flagged absent (Req 9).'''
-        path = tmp_path / 'null_descriptions.parquet'
-        pl.DataFrame(
-            {
-                'index': [0],
-                'code': ['311111'],
-                'title': ['Dog Food Manufacturing'],
-                'description': [None],
-                'excluded': [None],
-                'examples': [None],
-            },
-            schema_overrides={
-                'description': pl.Utf8,
-                'excluded': pl.Utf8,
-                'examples': pl.Utf8
-            },
-        ).write_parquet(path)
-
-        cache = _build_tokenization_cache(str(path), 'sentence-transformers/all-MiniLM-L6-v2', 128)
-
-        assert cache[0]['title']['present'] is True  # type: ignore
-        for channel in ('description', 'excluded', 'examples'):
-            assert cache[0][channel]['present'] is False  # type: ignore
-            assert int(cache[0][channel]['attention_mask'].sum()) == 2  # type: ignore
-
-    def test_a_window_beyond_the_trained_one_is_refused(self, sample_descriptions_parquet):
-        with pytest.raises(ValueError, match='trained input window'):
-            _build_tokenization_cache(
-                sample_descriptions_parquet, 'sentence-transformers/all-MiniLM-L6-v2', 256
-            )
 
 # -------------------------------------------------------------------------------------------------
 # Cache Save/Load Tests
@@ -351,14 +299,13 @@ class TestTokenizationCache:
         self, tokenization_config, sample_tokenization_cache
     ):
         '''Test loading existing cache.'''
-        # Create cache file and the sidecar a completed build records
+        # Create cache file
         cache_path = Path(tokenization_config.output_path)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(sample_tokenization_cache, cache_path)
-        _write_matching_sidecar(tokenization_config)
 
         # Load cache
-        cache = tokenization_cache(tokenization_config, **FINGERPRINTS, use_locking=False)
+        cache = tokenization_cache(tokenization_config, use_locking=False)
 
         assert cache is not None
         assert len(cache) == len(sample_tokenization_cache)
@@ -370,7 +317,7 @@ class TestTokenizationCache:
             cache_path.unlink()
 
         # Build cache
-        cache = tokenization_cache(tokenization_config, **FINGERPRINTS, use_locking=True)
+        cache = tokenization_cache(tokenization_config, use_locking=True)
 
         assert cache is not None
         assert len(cache) == 3  # From sample_descriptions_parquet
@@ -383,7 +330,7 @@ class TestTokenizationCache:
             cache_path.unlink()
 
         with pytest.raises(RuntimeError, match='Tokenization cache not found'):
-            tokenization_cache(tokenization_config, **FINGERPRINTS, use_locking=False)
+            tokenization_cache(tokenization_config, use_locking=False)
 
     @patch('naics_embedder.text_model.dataloader.tokenization_cache._acquire_lock')
     @patch('naics_embedder.text_model.dataloader.tokenization_cache._load_tokenization_cache')
@@ -393,7 +340,6 @@ class TestTokenizationCache:
         '''Test waiting for another worker to build cache.'''
         cache_path = Path(tokenization_config.output_path)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        _write_matching_sidecar(tokenization_config)
 
         # Simulate another worker building cache
         mock_acquire.return_value = None  # Can't acquire lock
@@ -402,7 +348,7 @@ class TestTokenizationCache:
 
         # Use a short timeout for testing
         with patch('naics_embedder.text_model.dataloader.tokenization_cache.time.sleep'):
-            cache = tokenization_cache(tokenization_config, **FINGERPRINTS, use_locking=True)
+            cache = tokenization_cache(tokenization_config, use_locking=True)
 
         assert cache is not None
         assert mock_load.call_count >= 2  # Should retry loading
@@ -414,7 +360,7 @@ class TestTokenizationCache:
             cache_path.unlink()
 
         # Build cache
-        tokenization_cache(tokenization_config, **FINGERPRINTS, use_locking=True)
+        tokenization_cache(tokenization_config, use_locking=True)
 
         assert cache_path.exists()
         # Verify no .tmp file remains
@@ -536,7 +482,7 @@ class TestCacheInvalidation:
             'index': [0],
             'code': ['311111'],
             'title': ['Dog Food'],
-            'description': ['A ' * 40],  # Long, and still inside both windows
+            'description': ['A ' * 200],  # Long description
             'excluded': [''],
             'examples': [''],
         }
@@ -641,7 +587,7 @@ class TestCacheInvalidation:
         )
 
         # Build initial cache
-        cache_v1 = tokenization_cache(cfg, **FINGERPRINTS, use_locking=True)
+        cache_v1 = tokenization_cache(cfg, use_locking=True)
         assert cache_path.exists()
         assert len(cache_v1) == 2
 
@@ -650,7 +596,7 @@ class TestCacheInvalidation:
         assert not cache_path.exists()
 
         # Should rebuild cache
-        cache_v2 = tokenization_cache(cfg, **FINGERPRINTS, use_locking=True)
+        cache_v2 = tokenization_cache(cfg, use_locking=True)
         assert cache_path.exists()
         assert cache_v2 is not None
         assert len(cache_v2) == 2
@@ -686,279 +632,3 @@ class TestCacheInvalidation:
         desc_dict_a = cache_a[0]['description']  # type: ignore
         desc_dict_b = cache_b[0]['description']  # type: ignore
         assert desc_dict_a['input_ids'].shape != desc_dict_b['input_ids'].shape  # type: ignore
-
-# -------------------------------------------------------------------------------------------------
-# Fingerprinted cache sidecar
-# -------------------------------------------------------------------------------------------------
-
-@pytest.fixture
-def counted_builds(monkeypatch):
-    builds = []
-
-    def fake_build(*_args):
-        builds.append(object())
-        return {0: {'code': '111111'}}
-
-    monkeypatch.setattr(
-        'naics_embedder.text_model.dataloader.tokenization_cache._build_tokenization_cache',
-        fake_build,
-    )
-    return builds
-
-def test_token_cache_rebuilds_when_description_fingerprint_changes(
-    tokenization_config, monkeypatch
-):
-    builds = []
-
-    def fake_build(*_args):
-        builds.append(object())
-        return {0: {'code': '111111'}}
-
-    monkeypatch.setattr(
-        'naics_embedder.text_model.dataloader.tokenization_cache._build_tokenization_cache',
-        fake_build,
-    )
-    tokenization_cache(
-        tokenization_config,
-        description_fingerprint='a' * 64,
-        codebook_fingerprint='b' * 64,
-    )
-    tokenization_cache(
-        tokenization_config,
-        description_fingerprint='c' * 64,
-        codebook_fingerprint='b' * 64,
-    )
-
-    assert len(builds) == 2
-
-def test_token_cache_is_reused_for_matching_fingerprints(tokenization_config, counted_builds):
-    tokenization_cache(tokenization_config, **FINGERPRINTS)
-    cache = tokenization_cache(tokenization_config, **FINGERPRINTS)
-
-    assert len(counted_builds) == 1
-    assert cache == {0: {'code': '111111'}}
-
-def test_token_cache_rebuilds_when_codebook_fingerprint_changes(
-    tokenization_config, counted_builds
-):
-    tokenization_cache(tokenization_config, **FINGERPRINTS)
-    tokenization_cache(
-        tokenization_config,
-        description_fingerprint=FINGERPRINTS['description_fingerprint'],
-        codebook_fingerprint='e' * 64,
-    )
-
-    assert len(counted_builds) == 2
-
-def test_token_cache_without_a_sidecar_is_rebuilt(
-    tokenization_config, sample_tokenization_cache, counted_builds
-):
-    cache_path = Path(tokenization_config.output_path)
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(sample_tokenization_cache, cache_path)
-
-    tokenization_cache(tokenization_config, **FINGERPRINTS)
-
-    assert len(counted_builds) == 1
-
-def test_a_cache_in_the_placeholder_format_is_rebuilt(
-    tokenization_config, sample_tokenization_cache, counted_builds
-):
-    cache_path = Path(tokenization_config.output_path)
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(sample_tokenization_cache, cache_path)
-    # The sidecar a cache built before Stage 5 wrote: the same inputs, no channel format
-    earlier = {
-        **FINGERPRINTS,
-        'tokenizer_name': tokenization_config.tokenizer_name,
-        'max_length': tokenization_config.max_length,
-    }
-    cache_path.with_name(cache_path.name + '.meta.json').write_text(json.dumps(earlier))
-
-    tokenization_cache(tokenization_config, **FINGERPRINTS)
-
-    assert len(counted_builds) == 1
-
-# -------------------------------------------------------------------------------------------------
-# Format v3: field markers and the summaries entry
-# -------------------------------------------------------------------------------------------------
-
-def _padded(tokenizer, text: str) -> torch.Tensor:
-    return tokenizer(
-        text, padding='max_length', truncation=True, max_length=128, return_tensors='pt'
-    )['input_ids'][0]
-
-@pytest.mark.unit
-def test_present_channels_are_cached_with_their_markers(sample_descriptions_parquet):
-    tokenizer = AutoTokenizer.from_pretrained('sentence-transformers/all-MiniLM-L6-v2')
-
-    cache = _build_tokenization_cache(
-        sample_descriptions_parquet, 'sentence-transformers/all-MiniLM-L6-v2', 128
-    )
-
-    assert torch.equal(
-        cache[0]['title']['input_ids'], _padded(tokenizer, 'title: Dog Food Manufacturing')
-    )
-    assert torch.equal(
-        cache[2]['description']['input_ids'],
-        _padded(tokenizer, 'description: Saw logs into lumber')
-    )
-    # An absent channel stays the unmarked empty string
-    assert cache[0]['excluded']['present'] is False
-    assert torch.equal(cache[0]['excluded']['input_ids'], _padded(tokenizer, ''))
-
-@pytest.mark.unit
-def test_the_sidecar_records_the_markers_and_the_pins_summaries(
-    tokenization_config, counted_builds
-):
-    tokenization_cache(tokenization_config, **FINGERPRINTS)
-
-    cache_path = Path(tokenization_config.output_path)
-    sidecar = json.loads(cache_path.with_name(cache_path.name + '.meta.json').read_text())
-    assert sidecar['cache_format'] == 'channels-v3'
-    assert sidecar['field_markers'] == {
-        'title': 'title: ',
-        'description': 'description: ',
-        'excluded': 'excluded: ',
-        'examples': 'examples: ',
-    }
-    # The seam's dummy pin for MiniLM (tests/conftest.py): a site that recorded None would fail
-    assert sidecar['summaries'] == summaries_identity(tokenization_config.tokenizer_name)
-    assert sidecar['summaries'] is not None
-
-@pytest.mark.unit
-def test_a_cache_in_the_unmarked_v2_format_is_rebuilt(
-    tokenization_config, sample_tokenization_cache, counted_builds
-):
-    cache_path = Path(tokenization_config.output_path)
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(sample_tokenization_cache, cache_path)
-    # The sidecar a Stage 5 cache wrote: the same inputs, unmarked, with no summaries entry
-    earlier = {
-        **FINGERPRINTS,
-        'tokenizer_name': tokenization_config.tokenizer_name,
-        'max_length': tokenization_config.max_length,
-        'cache_format': 'channels-v2',
-    }
-    cache_path.with_name(cache_path.name + '.meta.json').write_text(json.dumps(earlier))
-
-    tokenization_cache(tokenization_config, **FINGERPRINTS)
-
-    assert len(counted_builds) == 1
-
-def _repin(monkeypatch, backbone: str) -> str:
-    '''Pin other summaries for the backbone, as a new committed artifact would.'''
-
-    monkeypatch.setitem(
-        window_summaries.WINDOW_SUMMARIES,
-        backbone,
-        SummariesPin(path='other_summaries.csv', sha256='a' * 64, window=128),
-    )
-    return 'a' * 64
-
-@pytest.mark.unit
-def test_a_cache_built_under_other_summaries_is_rebuilt(
-    tokenization_config, counted_builds, monkeypatch
-):
-    tokenization_cache(tokenization_config, **FINGERPRINTS)
-    _repin(monkeypatch, tokenization_config.tokenizer_name)
-
-    tokenization_cache(tokenization_config, **FINGERPRINTS)
-
-    assert len(counted_builds) == 2
-
-@pytest.mark.unit
-def test_a_cache_built_under_other_markers_is_rebuilt(
-    tokenization_config, counted_builds, monkeypatch
-):
-    tokenization_cache(tokenization_config, **FINGERPRINTS)
-    monkeypatch.setattr(
-        'naics_embedder.text_model.dataloader.tokenization_cache.marker',
-        lambda field: f'[{field}] ',
-    )
-
-    tokenization_cache(tokenization_config, **FINGERPRINTS)
-
-    assert len(counted_builds) == 2
-
-@pytest.mark.unit
-def test_a_stale_sidecar_is_refused_naming_each_key_that_differs(
-    tokenization_config, counted_builds, monkeypatch
-):
-    tokenization_cache(tokenization_config, **FINGERPRINTS)
-    recorded = summaries_identity(tokenization_config.tokenizer_name)
-    expected = _repin(monkeypatch, tokenization_config.tokenizer_name)
-
-    with pytest.raises(RuntimeError, match='run prepare_data') as verified:
-        load_verified_tokenization_cache(tokenization_config, **FINGERPRINTS)
-    with pytest.raises(RuntimeError, match='Tokenization cache not found') as unlocked:
-        tokenization_cache(tokenization_config, **FINGERPRINTS, use_locking=False)
-
-    for refusal in (verified, unlocked):
-        message = str(refusal.value)
-        assert f"'summaries': ('{recorded}', '{expected}')" in message
-        # Only the keys that differ, with both values
-        assert 'description_fingerprint' not in message
-
-# -------------------------------------------------------------------------------------------------
-# Window-fitting summaries
-# -------------------------------------------------------------------------------------------------
-
-MINILM = 'sentence-transformers/all-MiniLM-L6-v2'
-# 36 tokens marked, over a 32-token window; the summary is 12
-OVER_WINDOW = (
-    'Farms grow corn. Farms grow wheat. Farms sell grain. Farms buy seed. Farms hire labor. '
-    'Farms rent land. Farms store crops. Farms ship feed.'
-)
-SUMMARY = 'Farms grow corn. Farms sell grain.'
-
-@pytest.fixture
-def over_window_descriptions(tmp_path):
-    path = tmp_path / 'descriptions.parquet'
-    pl.DataFrame(
-        {
-            'index': [0],
-            'code': ['311111'],
-            'title': ['Dog Food'],
-            'description': [OVER_WINDOW],
-            'excluded': [None],
-            'examples': [None],
-        },
-        schema_overrides={
-            'excluded': pl.Utf8,
-            'examples': pl.Utf8
-        },
-    ).write_parquet(path)
-    return path
-
-@pytest.mark.unit
-def test_an_over_window_text_is_cached_as_its_pinned_summary(
-    tmp_path, monkeypatch, over_window_descriptions
-):
-    # The seam's MiniLM pin names no file; this test's pin names one, at the test's window
-    row = {
-        'code': '311111',
-        'channel': 'description',
-        'source_sha256': text_sha256(OVER_WINDOW),
-        'window': 32,
-        'summary': SUMMARY,
-        'source_tokens': 36,
-        'summary_tokens': 12,
-        'units_kept': 2,
-        'units_total': 8,
-    }
-    pin = pin_artifact(tmp_path / 'window_summaries.csv', [row], window=32)
-    monkeypatch.setitem(window_summaries.WINDOW_SUMMARIES, MINILM, pin)
-
-    cache = _build_tokenization_cache(str(over_window_descriptions), MINILM, 32)
-
-    expected = tokenize_field(AutoTokenizer.from_pretrained(MINILM), 'description', SUMMARY, 32)
-    assert torch.equal(cache[0]['description']['input_ids'], expected['input_ids'])
-    assert cache[0]['description']['present'] is True
-
-@pytest.mark.unit
-def test_an_over_window_text_without_a_pin_is_refused(monkeypatch, over_window_descriptions):
-    monkeypatch.delitem(window_summaries.WINDOW_SUMMARIES, MINILM)
-
-    with pytest.raises(ValueError, match="code 311111's description is over the 32-token window"):
-        _build_tokenization_cache(str(over_window_descriptions), MINILM, 32)

@@ -1,245 +1,665 @@
-# System Overview
+# NAICS Hyperbolic Embedding System
 
-The project plans three different types of embedding over the bundle's 2,125 NAICS 2022 codes:
-relatedness (type 1), text→code (type 2) and economic coordinates (type 3). The NAICS tree is
-their shared codebook, not a fourth type. See the [home page](index.md) for each type's use, its
-judging panel and its status. This page describes the code that exists and which type it serves.
+**Unified Framework for Hierarchical Representation Learning**
 
-## What Each Part Serves
+---
 
-| Part | Modules | Serves | State |
-|------|---------|--------|-------|
-| Supervision bundle and codebook | `data/`, `supervision/` | All three types | Built |
-| Text model | `text_model/` | Type 2, and type 3's trained candidates | Built and trained |
-| Outcome panel | `panels/outcome.py`, `panels/lexical_encoder.py` | Type 2 (reported only), and checkpoint selection | Built |
-| Regressor and growth panels | `panels/regressor.py`, `panels/ridge.py` | Type 3 | Built |
-| Decision tooling | `decision/` | Type 3, and the earlier three-panel decisions | Built |
-| Deterministic economic candidates | `tree_model/`, `decision/candidates.py` | Type 3 | Built |
-| ITA panel | none | Type 2 | Not built |
-| Relatedness panel and model | none | Type 1 | Not built |
-| HGCN graph refinement | `graph_model/` | No type | Parked |
+## Table of Contents
 
-The economic decision (type 3) has not run, and no text→code (type 2) decision exists under the
-new design. No sealed test split has been opened.
+1. [Overview](#1-overview)
+2. [System Architecture Overview](#2-system-architecture-overview)
+3. [Multi-Channel Text Encoding](#3-multi-channel-text-encoding)
+4. [Mixture-of-Experts Fusion](#4-mixture-of-experts-fusion)
+5. [Hyperbolic Geometry & Lorentz Model](#5-hyperbolic-geometry--lorentz-model)
+6. [Contrastive Learning Framework](#6-contrastive-learning-framework)
+7. [Sampling Strategies](#7-sampling-strategies)
+8. [Curriculum Learning (SADC)](#8-structure-aware-dynamic-curriculum-sadc)
+9. [False Negative Mitigation](#9-false-negative-mitigation)
+10. [Additional Loss Components](#10-additional-loss-components)
+11. [Evaluation Metrics](#11-evaluation-metrics)
+12. [Distributed Training](#12-distributed-training)
+13. [Implementation Reference](#13-implementation-reference)
 
-## Text Model Architecture
+---
 
-One shared LoRA-adapted backbone reads each present code field and each query. The reference
-fusion is the masked mean. One `Linear(384, d)` follows, with d = 8, 16 or 32 (default 16). A
-geometry head then maps the projection to a point.
+## 1. Overview
 
-```text
-Marked code fields and queries
-             |
-Shared LoRA backbone, mean pooling per present field
-             |
-Masked fusion -> one Linear(384, d)
-             |
-Geometry head: hyperbolic (default), euclidean or spherical
-             |
-Task + code-to-code (+ radial) terms
-             |
-Outcome validation MRR -> earliest best checkpoint
-             |
-2,125-code table export
+The NAICS Hyperbolic Embedding System is a unified framework for learning hierarchical representations of the North American Industry Classification System (NAICS) taxonomy. The system addresses a fundamental challenge in representation learning: embedding tree-structured categorical data into a continuous vector space while preserving hierarchical relationships.
+
+Unlike standard classification approaches that treat categories as equidistant entities, this system recognizes that NAICS codes exist within a rich taxonomic structure spanning from broad Sectors (2-digit) to precise National Industries (6-digit). The semantic distance between sibling codes like 541511 (Custom Computer Programming) and 541512 (Computer Systems Design) is fundamentally different from the distance to 111110 (Soybean Farming).
+
+### Key Architectural Decisions
+
+**1. Hyperbolic Geometry (Lorentz Model):** Euclidean space is geometrically incompatible with tree structures—tree nodes grow exponentially with depth while Euclidean volume grows only polynomially. Hyperbolic space, with its exponential volume growth, provides a natural, low-distortion embedding environment for hierarchies. The Lorentz model is chosen over the Poincaré ball for its superior numerical stability.
+
+**2. Mixture-of-Experts Fusion:** Each NAICS code has four text channels (title, description, examples, excluded) with heterogeneous informativeness. MoE with Top-2 gating enables learning multiple specialized fusion strategies, allowing different experts to handle different types of codes.
+
+**3. Curriculum-Based Training:** A three-phase Structure-Aware Dynamic Curriculum (SADC) progressively introduces complexity: structural initialization → geometric refinement → false negative mitigation.
+
+**4. Decoupled Contrastive Learning:** DCL provides better gradient flow and numerical stability compared to standard InfoNCE, with the loss computed as:
+
+```
+L = (-pos_sim + logsumexp(neg_sims)).mean()
 ```
 
-## Shared Text Encoding
+---
 
-The fields are `title`, `description`, `examples`, `excluded` and `query`. Each present text is
-marked with its field, such as `title: Computer Systems Design Services`. A null or blank channel
-never enters the backbone and does not contribute to fusion. Every field shares the same LoRA
-adapters. The reference backbone is `sentence-transformers/all-MiniLM-L6-v2`.
+## 2. System Architecture Overview
 
-A text longer than the backbone's trained input window uses the committed window-fitting
-summaries. Token caches pin the descriptions, tokenizer and window. The checkpoint contract
-records the summary hash. Truncation is refused. See the [input-window API](api/input_window.md).
+The system consists of four sequential stages, each designed to preserve or enhance the hierarchical geometry of NAICS codes:
 
-## Fusion and Projection
+| Stage | Component | Output |
+|-------|-----------|--------|
+| 1 | Multi-Channel Text Encoding (4 LoRA-adapted transformers) | E_title, E_desc, E_examples, E_excluded (4 × embedding_dim) |
+| 2 | Mixture-of-Experts Fusion (Top-2 gating, 4 experts) | E_fused (embedding_dim) |
+| 3 | Hyperbolic Projection (Lorentz exponential map) | E_hyp (embedding_dim + 1) |
+| 4 | Contrastive Learning (DCL + auxiliary losses) | Trained embeddings on Lorentz hyperboloid |
 
-`model.fusion` chooses masked mean, attention pooling or a mixture of experts (MoE). Attention
-starts as the masked mean. MoE routes the masked mean through top-2 experts and adds its
-load-balancing term only for that ablation. No fusion choice adds a mining or sampling
-curriculum. One affine projection maps the fused backbone vector to `model.dimension`.
+### Data Flow Diagram
 
-## Geometry Heads and Live Radius
+```
+NAICS Code (4 text channels)
+        ↓
+[Multi-Channel Encoder]
+    ├─→ Title Encoder (LoRA) → E_title
+    ├─→ Description Encoder (LoRA) → E_desc
+    ├─→ Examples Encoder (LoRA) → E_examples
+    └─→ Excluded Encoder (LoRA) → E_excluded
+        ↓
+[Concatenate] → (embedding_dim × 4)
+        ↓
+[MoE Fusion] → E_fused (embedding_dim)
+        ↓
+[Hyperbolic Projection] → E_hyp (embedding_dim + 1)
+        ↓
+[Lorentz Hyperboloid] → Final Embedding
+```
 
-`model.geometry` selects the head: `hyperbolic` by default, or the flat `euclidean` and
-`spherical` heads (see [geometry arms](text_training.md#geometry-arms)). The default is the
-reference configuration, not the winner of the geometry × dimension comparison. That comparison
-adopted `euclidean-d16` (`specs/findings/geometry-by-dimension.md`). Under the new design, its
-decision stands as history and defines no deliverable.
+---
 
-The rest of this section describes the hyperbolic head. For projection v, let a be its norm and u
-its direction. The head computes `r = R * tanh(a / R)`, with `R = model.radius_bound` (default
-8). It then maps the tangent r u to `(cosh(r), sinh(r) u)`. The zero vector maps to the origin.
-Text curvature is fixed at 1, with no setting or learned parameter, and no fixed radius cap at 2.
-The head has no parameters. Gradients reach the projection through r and u.
+## 3. Multi-Channel Text Encoding
 
-Training distances use the stable polar form in float32, which gives zero distance for
-coincident anchors. Panel reads reconstruct Lorentz points from the exported tangent coordinates
-and compute on the CPU in float64. The export columns are `code`, `index`, `level`, then `e0`
-through `e{d-1}`, in the bundle's codebook order. Each embedding has d tangent coordinates. The
-reconstructed Lorentz point has d + 1 coordinates.
+Each NAICS code is characterized by four distinct text fields, each providing complementary information about the industry classification:
 
-## Three-Term Objective
+| Channel | Content | Purpose |
+|---------|---------|---------|
+| Title | Short code name (e.g., "Software Publishers") | Concise category identification |
+| Description | Detailed explanation of what the code encompasses | Rich semantic content |
+| Examples | Representative businesses in this category | Concrete instantiations |
+| Excluded | Codes explicitly NOT in this category | Disambiguation and boundaries |
 
-The objective has three terms. The first two have independent learned positive logit scales:
+### LoRA Adaptation
 
-- `task_loss`: a task query's cross-entropy sums probability over all its named target codes.
-- `code_code_loss`: each live code anchor matches a tree-distance soft target over all codes,
-  except itself and its unary partner.
-- `radial_loss`: squared error from the live anchor radius to `radial_step * (level - 1)`. It
-  exists only under the hyperbolic head.
+Each channel uses a separate LoRA-adapted transformer encoder based on sentence-transformers. LoRA (Low-Rank Adaptation) reduces trainable parameters while maintaining expressiveness:
 
-The total is the task loss plus `code_code_weight * code_code_loss` and
-`radial_weight * radial_loss`. MoE adds its load-balancing term only under `fusion=moe`. Text
-training has no DCL term, false-negative clustering, structural-preference loss or geometric
-miner. [The training guide](text_training.md#the-three-terms) defines the candidate sets and
-masks.
+| Parameter | Default Value | Description |
+|-----------|---------------|-------------|
+| base_model | all-mpnet-base-v2 | Pre-trained sentence transformer |
+| lora_r | 8 | LoRA rank (lower = fewer parameters) |
+| lora_alpha | 16 | LoRA scaling factor |
+| lora_dropout | 0.1 | Dropout rate for regularization |
+| target_modules | all-linear | Universal targeting for any transformer |
 
-## Epoch and Candidate Cache
+Gradient checkpointing is enabled by default to reduce memory usage during backpropagation, which is critical for large batch sizes or limited GPU memory.
 
-The data module makes two streams: code anchors and eligible task queries. A deterministic
-seed/epoch permutation visits each member once. The step count is the query count divided by
-`queries_per_step`, rounded up: 11,039 queries at 128 give 87 steps. The code anchors are split
-across those steps as evenly as possible.
+---
 
-At fit start and after each epoch, a detached cache encodes all code rows in eval mode without
-gradients. At each step, the current live code anchors replace their cached rows. So a task
-query's candidates have live gradients where they are current anchors, and detached embeddings
-elsewhere. Text training builds no validation loader.
+## 4. Mixture-of-Experts Fusion
 
-## Monitor, Health and Exact Resume
+The relative importance of text channels varies across NAICS codes. For some codes, the title and description suffice; for others, the examples are most illustrative; for nuanced codes, the excluded field is critical for disambiguation. A static fusion strategy cannot adapt to this heterogeneity.
 
-After the cache refresh, the outcome validation monitor reads MRR (mean reciprocal rank). It
-records the selection-log read and writes `monitor_reads.jsonl`. That float64 MRR is
-`val/outcome_mrr`. It is the only score for the earliest best checkpoint, the plateau scheduler
-and early stopping. `epoch_summary.jsonl` records the same MRR with the loss, scale and per-level
-radius health values.
+### Why MoE Over Alternatives
 
-Under the new design, ITA validation reads will select type 2's checkpoints. The outcome panel
-keeps this selection role for the trained economic candidates. No ITA monitor exists yet.
+Three fusion strategies were evaluated: learned weighted average (static), gated attention (continuous dynamic control), and Mixture-of-Experts (discrete dynamic selection). MoE provides the most powerful paradigm because it offers coarse-grained selection between multiple specialized processing paths, not just dynamic weighting.
 
-Text training uses one device. On CUDA the backbone uses `bf16-mixed`. Fusion, projection, head,
-distances and losses stay float32. CPU and MPS use `32-true`. The model uses AdamW, one warmup
-epoch and an MRR-driven plateau schedule. The learned scales have no weight decay, and each
-optimizer step clamps them.
+The MoE framework allows the model to effectively perform a learned architectural search, discovering experts optimized for different input types. One expert might specialize in ambiguity resolution (up-weighting the excluded channel), while another becomes a general classification expert focused on title and description.
 
-Checkpoints identify objective `req11-v1`, the bundle, encoder, preprocessing, seed and 21 run
-settings. A checkpoint from an earlier objective is refused before model loading. Exact resume
-requires the same experiment directory and settings. It rebuilds the code cache, keeps both
-JSONL files through the resumed epoch, and continues them. Resume only `--ckpt-path last`. An
-early-stopped run exits 1 with `early stopping ended the run at epoch k`. A spent epoch budget
-is a no-op. See [exact resume](text_training.md#exact-resume).
+### Architecture
 
-## Economic Candidates and Decision
+| Component | Configuration | Function |
+|-----------|---------------|----------|
+| Input | embedding_dim × 4 | Concatenated channel embeddings |
+| Gating Network | Linear(input → num_experts) | Computes expert selection scores |
+| Top-K Selection | k = 2 | Selects 2 most relevant experts |
+| Expert Networks | 4 × 2-layer MLP | Linear→ReLU→Dropout→Linear |
+| Hidden Dim | 1024 | Expert network hidden dimension |
+| Output Projection | Linear(input → embedding_dim) | Projects back to embedding space |
 
-Type 3's test asks whether a candidate's coordinates predict employment growth better than the
-tree's ancestor indicators. Both read the same covariates, and the reference is
-`covariates+ancestors`. The growth panel has two regimes, `growth_seen` and `growth_heldout`.
+### Load Balancing Loss
 
-[`tools growth-margins`](usage.md#tools-growth-margins) fixed each regime's margin δ once, on
-2026-10-17, as 0.05 times the reference's validation MSE. That read scored no candidate
-(`specs/findings/growth-margins.md`). `tools decide` compares each candidate with the reference
-at 95 % non-inferiority and 97.5 % superiority. Only a candidate adopted over the reference is
-eligible. With none, the reference stands.
+Without correction, gating networks favor a small subset of "winning" experts, causing mode collapse. An auxiliary load balancing loss ensures even utilization:
 
-`conf/data/economic_candidates.yaml` freezes 18 candidates. Nine are deterministic and read text
-and the tree only:
+```
+L_aux = α · N · Σ(f_i · P_i)
+```
 
-- the text-only table reduced by PCA
-- the classical scaling of the tree distance
-- the text-only table smoothed over each code's lineage
+Where N is the number of experts, α = 0.01 (default coefficient), f_i is the fraction of tokens routed to expert i, and P_i is the average gating probability for expert i.
 
-`tools economic-build` builds each of them at d = 8, 16 and 32. The other nine are the trained arms
-of the geometry × dimension comparison. `tools economic-read` reads one candidate. The decision
-over all 18 has not run. It waits for the project owner's approval.
+### Global-Batch vs. Micro-Batch Statistics
 
-## Diagnostics and HGCN
+A critical implementation detail: the auxiliary loss must be calculated on **global-batch** statistics, not micro-batch. Micro-batch balancing forces the router to balance within each sequence, hindering domain specialization. Global-batch balancing allows the router to send all "manufacturing" codes to Expert 1 and all "healthcare" codes to Expert 2, as long as total utilization remains balanced across the entire diverse batch.
 
-`tools diagnostics` reports structural statistics: sector separation, within-sector rank
-correlation, ancestor MAP, NDCG graded by the lowest common ancestor, the Pearson correlation of
-distance with the tree distance, and parent retrieval without unary pairs. It has no thresholds
-and selects nothing.
+This requires synchronizing expert utilization counts (f_i) and router probabilities (P_i) across all distributed workers via AllReduce before computing the loss.
 
-The hyperbolic graph convolutional network (HGCN) in `graph_model/` is parked. It keeps its
-four-phase graph curriculum, triplet objective, graph samplers and curvature utilities, but it
-feeds no type. Its old question, whether propagation over the tree helps, went to the smoothed
-economic candidates. The relatedness type does not revive the HGCN stage, but it may reuse its
-code. See [HGCN training](hgcn_training.md).
+---
 
-### Structural Spearman v1
+## 5. Hyperbolic Geometry & Lorentz Model
 
-The definition identifier is `structural-spearman-v1`. External fields use
-`structural_spearman_v1`. The Python entry point remains
-`HierarchyMetrics.spearman_correlation(predicted_distances, target_distances, min_distance=0.1)`.
-The inputs are equal-shaped square tensors with the documented real floating or integer dtypes.
-They are detached and moved to the CPU before validation and calculation.
+### The Geometric Mismatch Problem
 
-Both orientations of every off-diagonal pair must be finite and symmetric. Each matrix uses its
-own source-dtype tolerance: float64 `(rtol=1e-7, atol=1e-9)`, float32 `(1e-5, 1e-7)`,
-float16/bfloat16 `(1e-3, 1e-3)`, and exact equality for integers. Mirrored values are promoted to
-float64 and averaged. The strict upper triangle contributes exactly `N(N-1)/2` candidates. The
-diagonal, including non-finite diagonal sentinels, is ignored.
+Attempting to embed hierarchical data into Euclidean space faces a fundamental geometric incompatibility: the number of nodes in a tree grows exponentially with depth (~ b^L for branching factor b and depth L), while the volume of a Euclidean ball grows only polynomially with radius (~ r^d). This disparity inevitably leads to distortion.
 
-Canonical target distances below the finite `min_distance` threshold are removed only after
-validation. `n_total` counts candidates before this filter, and `n_pairs` counts observations
-after it. SciPy uses average ranks for exact ties in the two float64 vectors. Tolerance does not
-group near-equal observations. The p-value is discarded. The public result's `correlation` is a
-detached float32 scalar on the metric's configured device. CUDA and MPS do not select a different
-ranking algorithm. Promotion cannot reverse source quantization.
+Hyperbolic geometry provides a principled solution. Hyperbolic spaces have constant negative curvature, causing volume to grow exponentially with radius (~ e^r). This makes hyperbolic space a natural, parsimonious, low-distortion environment for embedding hierarchies.
 
-Malformed inputs raise `StructuralMetricInputError`, a `ValueError` subclass. A statistically
-undefined result has a `NaN` tensor and one of these ordered reasons:
+### The Lorentz Model
 
-1. fewer than two filtered observations (`fewer_than_two_observations`)
-2. both vectors constant (`constant_prediction_and_target`)
-3. prediction constant (`constant_prediction`)
-4. target constant (`constant_target`)
+Two common models of hyperbolic space are the Poincaré Ball and the Lorentz (Hyperboloid) Model. The Lorentz model is chosen for its superior numerical stability—the Poincaré model suffers from "the NaN problem" as embeddings approach the boundary.
 
-A defined result has `status='defined'` and `reason=None`. An unexpected non-finite SciPy result
-for otherwise defined inputs raises `RuntimeError`.
+The Lorentz model represents points as (x₀, x₁, ..., xₙ) on a hyperboloid satisfying:
 
-HGCN's training artifacts write an undefined correlation as JSON `null`. Lightning omits that
-numeric scalar but logs the pair counts.
+```
+-x₀² + x₁² + ... + xₙ² = -1/c
+```
 
-All unversioned historical fields (`spearman`, `spearman_correlation`,
-`val/spearman_correlation`, `val_spearman_correlation`) identify `legacy-ordinal-rank-v0`. Their
-order-sensitive ordinal ranks are not valid tied-rank Spearman, and they are not directly
-comparable with v1. Do not rewrite, dual-write or numerically convert old artifacts.
+Where x₀ is the time coordinate (hyperbolic radius), x₁...xₙ are spatial coordinates, and c is the curvature parameter (default: c = 1.0).
 
-This rank repair does not validate the formula that produced the distance matrices. HGCN's full
-evaluation stays fixed at curvature `1.0`. The text objective uses unit curvature without a
-curvature setting. Non-unit-curvature HGCN metric corrections are a separate change.
+### Key Operations
 
-## Reference Campaign (History)
+**Lorentz Inner Product:**
 
-The reference campaign trained ten seeds of the default configuration. It read three panels:
-outcome validation MRR, and the regressor panel's seen and held-out regimes at level 6.
-`tools sweep` validated every run's checkpoint, settings and complete monitor records before any
-export or decision read. `tools margins --multiple 3` fixed the reference margins before any
-candidate read. The geometry × dimension comparison then decided under those margins. Both are
-complete records. See [the campaign workflow](text_training.md#reference-campaign).
+```
+⟨u, v⟩_L = u₁v₁ + ... + uₙvₙ - u₀v₀
+```
 
-## Implementation Reference
+**Lorentzian Distance (Geodesic):**
 
-| Area | Modules |
-|------|---------|
-| Marked text and fusion | `text_model/fields.py`, `shared_encoder.py`, `fusion.py`, `moe.py` |
-| Query and target facts | `supervision/activity.py`, `queries.py`, `code_targets.py` |
-| Two-stream steps | `text_model/dataloader/datamodule.py` |
-| Objective and heads | `text_model/loss.py`, `hyperbolic.py`, `heads.py`, `naics_model.py` |
-| Cache and validation monitor | `text_model/monitor.py` |
-| Checkpoint campaign | `text_model/checkpoint_runner.py`, `decision/sweep.py` |
-| Health artifacts | `text_model/epoch_summary.py`, `radius_report.py` |
-| Economic candidates and decision | `tree_model/`, `decision/candidates.py`, `decision/economic.py` |
-| Graph refinement (parked) | `graph_model/hgcn.py`, `graph_model/curriculum/` |
+```
+d(u, v) = √c · arccosh(-⟨u, v⟩_L)
+```
 
-The text model has three mixins: `LossMixin` for MoE balancing, `LoggingMixin` for epoch health
-and `OptimizerMixin` for AdamW, warmup, plateau and scale clamping.
+**Exponential Map (Tangent → Hyperboloid):**
+
+```
+x₀ = cosh(||v|| / √c)
+x_rest = (sinh(||v|| / √c) · v) / ||v||
+```
+
+### Hyperbolic Projection Implementation
+
+The fused Euclidean embedding is projected onto the hyperboloid via a linear projection followed by the exponential map at the origin. The projection adds the time coordinate dimension (embedding_dim → embedding_dim + 1) and ensures points satisfy the Lorentz constraint through numerically stable clamping.
+
+### Hyperbolic Utilities (utils/hyperbolic.py)
+
+The system provides high-level abstractions for hyperbolic geometry through the `utils/hyperbolic` module:
+
+**LorentzManifold:** Extended Lorentz operations with validation and projection.
+
+- `minkowski_dot`: Minkowski inner product ⟨x, y⟩_L
+- `lorentz_norm_squared`: Squared Lorentz norm ⟨x, x⟩_L
+- `project_to_hyperboloid`: Ensures constraint ⟨x, x⟩_L = -1/c
+- `check_on_manifold`: Validates points lie on hyperboloid
+- `exp_map_zero` / `log_map_zero`: Maps between tangent space and manifold
+- `distance`: Geodesic distance computation
+- `parallel_transport`: Transport tangent vectors between points
+
+**CurvatureManager:** Phase-aware curvature management.
+
+| Phase | Curvature | Behavior |
+|-------|-----------|----------|
+| Phase 1 | Fixed high (2.0) | Anchoring structure |
+| Phases 2-4 | Learnable | Adapts to data |
+
+**ManifoldAdapter:** Wrapper for consistent hyperbolic operations with automatic projection and validation.
+
+```python
+from naics_embedder.utils.hyperbolic import ManifoldAdapter, CurvatureConfig
+
+adapter = ManifoldAdapter(
+    curvature_config=CurvatureConfig(phase1_curvature=2.0),
+    validate_manifold=True,
+    auto_project=True,
+)
+adapter.set_phase(2)  # Enable learnable curvature
+x_hyp = adapter.to_hyperboloid(tangent_vectors)
+```
+
+---
+
+## 6. Contrastive Learning Framework
+
+### Decoupled Contrastive Learning (DCL)
+
+The system uses Decoupled Contrastive Learning rather than standard InfoNCE. DCL decouples the positive and negative terms for improved gradient flow and numerical stability:
+
+```
+pos_sim = -d(anchor, positive) / τ
+neg_sims = [-d(anchor, negative_i) / τ for all i]
+L = (-pos_sim + logsumexp(neg_sims)).mean()
+```
+
+Where τ is the temperature parameter (default: 0.07). In hyperbolic space, similarity is defined as negative Lorentzian distance.
+
+### Key Differences from InfoNCE
+
+| Aspect | InfoNCE | DCL |
+|--------|---------|-----|
+| Formulation | log(exp(pos) / Σexp(all)) | -pos + logsumexp(neg) |
+| Coupling | Positive in denominator | Decoupled terms |
+| Loss Range | Always ≥ 0 | Can be negative |
+| Gradient Flow | Coupled gradients | Independent gradients |
+
+### Gradient Analysis
+
+The gradient magnitude with respect to a negative sample n is proportional to its probability weight in the softmax distribution:
+
+```
+w_in = exp(-d_L(z_i, z_n) / τ) / Z_i
+```
+
+This mathematical structure dictates the informational value of negatives. **Easy negatives** (d >> d_pos) contribute near-zero gradient. **Hard negatives** (d ≈ d_pos) provide strong learning signal. **Collapsing negatives** (d < d_pos) represent current errors and yield maximal gradients.
+
+### False Negative Masking
+
+When false negatives are detected (samples from different but semantically related classes), they are masked from the loss computation using the elimination strategy—setting their similarities to -∞ rather than re-categorizing them as positives. This is more robust to noise in pseudo-labels.
+
+```python
+neg_similarities = neg_similarities.masked_fill(false_negative_mask, -inf)
+```
+
+---
+
+## 7. Sampling Strategies
+
+The sampling strategy fundamentally governs learning dynamics. In dense hierarchical taxonomies like NAICS, the definition of "negative" is fluid and context-dependent.
+
+### The Gradient-Semantic Trade-off
+
+Standard contrastive learning treats all negatives equally. However, a model initialized with random weights will immediately separate "Farming" from "Programming" based on coarse lexical features. Triplets with distant negatives quickly satisfy the margin condition, driving loss to zero and extinguishing gradient signal.
+
+To learn fine-grained features distinguishing "Custom Programming" from "Systems Design", sampling must mine negatives from the local neighborhood—"cousins" and "siblings" of the hierarchy. Yet pushing semantically proximal nodes apart risks shattering cluster structure.
+
+### Negative Type Taxonomy
+
+| Type | Tree Distance | Gradient | Risk | Recommendation |
+|------|---------------|----------|------|----------------|
+| Siblings | d = 2 | Very High | False Negative | Mask in Phase 1 |
+| Cousins | d = 4 | High | Low | Optimal negatives |
+| 2nd Cousins | d = 6 | Medium | Very Low | Good negatives |
+| Distant | d ≥ 8 | Near Zero | None | Low utility |
+
+### Hard Negative Mining
+
+Embedding-based hard negative mining dynamically selects negatives that are currently close to the anchor in hyperbolic space. The LorentzianHardNegativeMiner computes distances to all candidate negatives and selects the top-k with smallest distances.
+
+This adapts to the model's current state, targeting exact boundaries where the model is confused. However, it risks the "False Negative Trap" in hierarchical data—embeddings closest to an anchor are likely siblings or cousins, which are semantically similar.
+
+### Router-Guided Sampling
+
+Router-guided sampling selects negatives that maximize confusion in the MoE gating network. If the router sends anchor and negative to the same experts with similar confidence, they are "computationally indistinguishable." Using these as contrastive negatives forces experts to become more discriminative and combats mode collapse.
+
+### Global Batch Sampling
+
+A local micro-batch (e.g., size 32 per GPU) is statistically unlikely to contain "Cousin" negatives (distance-4). Cross-device negative sampling gathers embeddings from all GPUs to create a larger candidate pool, enabling selection of meaningful hard negatives.
+
+---
+
+## 8. Structure-Aware Dynamic Curriculum (SADC)
+
+The optimal sampling strategy is not a single static configuration but a dynamic, structure-aware process that evolves over training. The SADC implements three phases:
+
+### Phase 1: Structural Initialization (0-30%)
+
+**Objective:** Establish global topology and local clustering based on the explicit NAICS tree.
+
+**Strategy:** Tree-Distance Weighted Sampling with Sibling Masking
+
+```
+P_S1(n|a) ∝ 1/d_tree(a,n)^α · 𝟙(d_tree(a,n) > 2)
+```
+
+Inverse distance weighting (α ≈ 1.5) biases selection toward "Cousins" (d=4). Siblings (d=2) are explicitly masked—treating siblings as negatives early in training is dangerous because the model lacks feature maturity to distinguish them subtly.
+
+**Curriculum Flags:** `use_tree_distance=True`, `mask_siblings=True`
+
+### Phase 2: Geometric Refinement (30-70%)
+
+**Objective:** Refine decision boundaries using the learned metric space.
+
+**Strategy:** Annealed Hard Negative Mining in Lorentz Space
+
+As the embedding space matures, transition from symbolic tree priors to learned semantics. Sample a candidate pool, then select top-k negatives minimizing Lorentzian distance. Router-guided sampling is also enabled to force expert specialization.
+
+**Curriculum Flags:** `enable_hard_negative_mining=True`, `enable_router_guided_sampling=True`
+
+### Phase 3: False Negative Mitigation (70-100%)
+
+**Objective:** Clean embedding space of artifacts; resolve semantic ambiguities.
+
+**Strategy:** Clustering-Based False Negative Elimination (FNE)
+
+Periodically freeze the encoder and perform Hyperbolic K-Means clustering. Assign cluster IDs as pseudo-labels. When sampling negatives, if Cluster(anchor) == Cluster(negative), eliminate that negative from the loss. This accepts that some distinct codes are semantically identical and stops fighting the data.
+
+**Curriculum Flags:** `enable_clustering=True`
+
+### Phase Transition Summary
+
+| Phase | Epochs | Key Features | Goal |
+|-------|--------|--------------|------|
+| 1 | 0-30% | Tree-distance weighting, sibling masking | Build skeleton |
+| 2 | 30-70% | Hard negative mining, router-guided sampling | Refine shape |
+| 3 | 70-100% | Clustering-based FNE | Clean artifacts |
+
+---
+
+## 9. False Negative Mitigation
+
+### The False Negative Problem
+
+In contrastive learning, a "false negative" is a sample treated as negative despite being semantically similar to the anchor. This problem is acute for NAICS: given anchor 541511 (Custom Computer Programming), sibling 541512 (Computer Systems Design) is semantically very close. Standard contrastive loss would incorrectly apply repulsive force, damaging hierarchical structure.
+
+The detrimental effect is pronounced in large-scale datasets with high semantic concept density—a perfect description of NAICS. Consequences include discarding valuable shared semantic information and slowed convergence.
+
+### Why Curriculum-Based Detection
+
+Attempting false negative detection too early is counterproductive. In initial training, the embedding space is largely random—any "semantic neighbors" identified via clustering would be spurious. The detection mechanism should activate only after the embedding space has stabilized (typically 70% of training).
+
+This creates a self-correction loop: the model first learns coarse representations, then uses that emergent structure to identify and correct inconsistencies in its own training objective, then refines representations based on this more accurate objective.
+
+### Detection via Hyperbolic K-Means
+
+Unlike standard Euclidean K-Means, the system uses Hyperbolic K-Means operating directly in Lorentz space. This is more appropriate for hyperbolic embeddings and preserves geometric structure during clustering.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| n_clusters | 500 | Number of semantic clusters |
+| curvature | 1.0 | Lorentz model curvature |
+| max_iter | 100 | Maximum K-Means iterations |
+| tol | 1e-4 | Convergence tolerance |
+| update_frequency | 5 epochs | Re-clustering interval in Phase 3 |
+
+### Elimination vs. Attraction Strategy
+
+Two mitigation strategies exist after identifying false negatives. **Elimination** removes false negatives from the denominator—the model ignores them. **Attraction** re-categorizes them as positives in the numerator—the model pulls them closer.
+
+Research indicates attraction is less tolerant to noise in pseudo-labels. Since clustering-based detection inevitably produces some noise, **elimination is the recommended and implemented strategy**.
+
+---
+
+## 10. Additional Loss Components
+
+Beyond the primary DCL contrastive loss, the system includes several auxiliary losses to enforce specific geometric and structural properties:
+
+### Hierarchy Preservation Loss
+
+Directly optimizes embedding distances to match ground-truth tree distances:
+
+```
+L_hierarchy = weight · MSE(d_embedding, d_tree)
+```
+
+For each pair of codes in the batch, the loss penalizes deviations between Lorentzian geodesic distance and NAICS tree distance. Default weight: 0.325.
+
+### LambdaRank Loss (Rank Order Preservation)
+
+Global ranking optimization using LambdaRank to preserve rank-order relationships.
+
+Unlike pairwise losses, LambdaRank optimizes NDCG@k (Normalized Discounted Cumulative Gain), weighting pairs by their impact on ranking position. This provides position-aware optimization considering all pairs, not just anchor-positive-negative triplets. Default weight: 0.275.
+
+### Radius Regularization
+
+Prevents hyperbolic embeddings from collapsing to the origin or expanding too far:
+
+```
+L_radius = weight · ||r - target_radius||²
+```
+
+Where r is the hyperbolic radius (time coordinate x₀). Default weight: 0.01.
+
+### MoE Load Balancing Loss
+
+As described in Section 4, ensures even expert utilization:
+
+```
+L_aux = α · N · Σ(f_i · P_i)
+```
+
+Default coefficient α = 0.01.
+
+### Total Loss
+
+```
+L_total = L_DCL + L_hierarchy + L_lambdarank + L_radius + L_load_balancing
+```
+
+| Loss Component | Default Weight | Purpose |
+|----------------|----------------|---------|
+| DCL Contrastive | 1.0 (implicit) | Primary representation learning |
+| Hierarchy Preservation | 0.325 | Tree structure alignment |
+| LambdaRank | 0.275 | Rank-order preservation |
+| Radius Regularization | 0.01 | Embedding stability |
+| Load Balancing | 0.01 | Expert utilization balance |
+
+---
+
+## 11. Evaluation Metrics
+
+The system computes comprehensive evaluation metrics during training to monitor hierarchy preservation, embedding quality, and potential failure modes.
+
+### Hierarchy Preservation Metrics
+
+| Metric | Description | Ideal Value |
+|--------|-------------|-------------|
+| Cophenetic Correlation | Correlation between embedding and tree distances | → 1.0 |
+| Spearman Correlation | Rank-order correlation of distance pairs | → 1.0 |
+| NDCG@5 | Ranking quality (top 5 neighbors) | → 1.0 |
+| NDCG@10 | Ranking quality (top 10 neighbors) | → 1.0 |
+| NDCG@20 | Ranking quality (top 20 neighbors) | → 1.0 |
+| Mean Distortion | Average distance distortion from tree | → 0.0 |
+
+### Hyperbolic Geometry Metrics
+
+| Metric | Description | Notes |
+|--------|-------------|-------|
+| Lorentz Norm Mean | Average ⟨x,x⟩_L across embeddings | Should be ≈ -1/c |
+| Lorentz Norm Violations | Points violating hyperboloid constraint | Should be 0 |
+| Hyperbolic Radius Mean | Average x₀ (time coordinate) | Indicates hierarchy depth |
+| Hyperbolic Radius Std | Standard deviation of radii | Indicates spread |
+
+### Collapse Detection
+
+The system monitors for embedding collapse, where all embeddings converge to a single point or small region, indicating training failure:
+
+| Metric | Description | Warning Threshold |
+|--------|-------------|-------------------|
+| Norm CV | Coefficient of variation of norms | < 0.1 indicates collapse |
+| Distance CV | Coefficient of variation of pairwise distances | < 0.1 indicates collapse |
+| Variance Collapse | Boolean flag for detected collapse | True = problem |
+
+---
+
+## 12. Distributed Training
+
+### Multi-GPU Support
+
+The system supports distributed training with automatic global batch sampling. Key features:
+
+**Global Negative Gathering:** When hard negative mining or router-guided sampling is enabled, negative embeddings are gathered from all GPUs using `torch.distributed.all_gather`. This creates a much larger candidate pool for hard negative selection.
+
+**Gradient Flow:** The implementation preserves gradients through all_gather operations. During backpropagation, gradients are scattered back to each rank, ensuring all GPUs receive gradient updates for their embeddings.
+
+**Global-Batch Load Balancing:** Expert utilization statistics are synchronized across all workers via AllReduce before computing the auxiliary loss, enabling true domain specialization.
+
+### Memory Management
+
+The system monitors and logs VRAM usage for distributed operations:
+
+| Metric | Example (batch=32, world=4, k=24) |
+|--------|-----------------------------------|
+| train/global_batch/global_negatives_memory_mb | ~9 MB per GPU |
+| train/global_batch/similarity_matrix_memory_mb | ~393 KB per batch |
+| train/global_batch/global_batch_size | 128 (32 × 4) |
+| train/global_batch/global_k_negatives | 96 (24 × 4) |
+
+---
+
+## 13. Sampling Architecture
+
+- **Data Layer (Streaming Dataset):** Builds candidate pools, applies Phase 1 inverse tree-distance weighting, masks siblings, and prioritizes explicit exclusions. Negatives carry `explicit_exclusion` flags for downstream logging.
+- **Model Layer (NAICSContrastiveModel):** Performs Phase 2+ mining (embedding-based, router-guided), norm-adaptive margins, and Phase 3 false-negative masking. Curriculum flags control which mechanisms are active.
+- **Interface:** Data layer supplies pre-weighted negatives and metadata; model reshapes/reorders negatives for harder sampling and logs tree-distance and router confusion metrics.
+- See `docs/sampling_architecture.md` for full details.
+
+---
+
+## 13. Implementation Reference
+
+### Key Modules
+
+| Module | Location | Purpose |
+|--------|----------|---------|
+| `NAICSContrastiveModel` | `text_model/naics_model.py` | Main Lightning module (mixin-based) |
+| `MultiChannelEncoder` | `text_model/encoder.py` | 4-channel text encoding |
+| `MixtureOfExperts` | `text_model/moe.py` | MoE fusion layer |
+| `HyperbolicProjection` | `text_model/hyperbolic.py` | Lorentz projection |
+| `LorentzDistance` | `text_model/hyperbolic.py` | Geodesic distance |
+| `LorentzOps` | `text_model/hyperbolic.py` | Static utility class for Lorentz operations |
+| `HyperbolicInfoNCELoss` | `text_model/loss.py` | DCL implementation |
+| `HierarchyPreservationLoss` | `text_model/loss.py` | Tree alignment loss |
+| `LambdaRankLoss` | `text_model/loss.py` | Ranking loss |
+| `CurriculumScheduler` | `text_model/curriculum.py` | SADC phase management |
+| `HyperbolicKMeans` | `text_model/hyperbolic_clustering.py` | Lorentz clustering |
+| `LorentzianHardNegativeMiner` | `text_model/hard_negative_mining.py` | HNM in hyperbolic space |
+| `RouterGuidedNegativeMiner` | `text_model/hard_negative_mining.py` | Router-confusion mining |
+| `NormAdaptiveMargin` | `text_model/hard_negative_mining.py` | Sech-based adaptive margins |
+
+### Model Mixins
+
+The `NAICSContrastiveModel` is decomposed into functional mixins for maintainability:
+
+| Mixin | Location | Purpose |
+|-------|----------|---------|
+| `DistributedMixin` | `text_model/mixins/distributed.py` | Global batch sampling for multi-GPU |
+| `LossMixin` | `text_model/mixins/loss.py` | Loss computation (hierarchy, LambdaRank, radius) |
+| `CurriculumMixin` | `text_model/mixins/curriculum.py` | Hard negative mining, router-guided sampling |
+| `LoggingMixin` | `text_model/mixins/logging.py` | Training and validation metric logging |
+| `ValidationMixin` | `text_model/mixins/validation.py` | Validation step and evaluation logic |
+| `OptimizerMixin` | `text_model/mixins/optimizer.py` | Optimizer and scheduler configuration |
+
+### torch.compile Support
+
+Core hyperbolic operations are optimized using PyTorch 2.0+ `torch.compile` for improved throughput via kernel fusion:
+
+| Module | Location | Purpose |
+|--------|----------|---------|
+| `CompileConfig` | `utils/compile.py` | Compile mode and backend configuration |
+| `CompiledLorentzOps` | `utils/compile.py` | Drop-in compiled replacement for LorentzOps |
+| `maybe_compile` | `utils/compile.py` | Conditional compilation decorator |
+
+**Compiled operations:**
+
+- `compiled_exp_map_zero`: Exponential map from tangent space to hyperboloid
+- `compiled_log_map_zero`: Logarithmic map from hyperboloid to tangent space
+- `compiled_lorentz_distance`: Geodesic distance computation
+- `compiled_minkowski_dot`: Minkowski inner product
+- `compiled_project_to_hyperboloid`: Projection onto Lorentz manifold
+
+**Configuration:**
+
+```python
+from naics_embedder.utils.compile import CompileConfig, set_compile_config
+
+# Configure compile behavior
+config = CompileConfig(
+    enabled=True,               # Enable torch.compile (requires PyTorch 2.0+)
+    mode='reduce-overhead',     # Best for small tensors and repeated calls
+    backend='inductor',         # Default, best performance
+    dynamic=True,               # Support varying batch sizes
+)
+set_compile_config(config)
+```
+
+Compilation can be disabled via environment variable: `NAICS_DISABLE_COMPILE=1`
+
+### Default Hyperparameters
+
+| Category | Parameter | Default |
+|----------|-----------|---------|
+| Model | base_model_name | all-mpnet-base-v2 |
+| LoRA | r / alpha / dropout | 8 / 16 / 0.1 |
+| MoE | num_experts / top_k / hidden_dim | 4 / 2 / 1024 |
+| Loss | temperature / curvature | 0.07 / 1.0 |
+| Loss Weights | hierarchy / rank_order / radius_reg / level_radius | 0.45 / 0.35 / 0.15 / 0.05 |
+| MoE | load_balancing_coef | 0.01 |
+| Training | learning_rate / weight_decay | 2e-4 / 0.01 |
+| Training | warmup_steps | 500 |
+| Curriculum | phase1_end / phase2_end | 0.3 / 0.7 |
+| Clustering | n_clusters / update_freq | 500 / 5 epochs |
+
+### CLI Commands
 
 ```bash
-uv run naics-embedder tools visualize --summary checkpoints/reference/epoch_summary.jsonl
-uv run naics-embedder tools diagnostics --table arm.parquet --geometry hyperbolic   --codebook PATH/naics_codebook.parquet
+# Data preprocessing
+uv run naics-embedder data all
+
+# Training
+uv run naics-embedder train
 ```
+
+---
+
+## Appendix A: Mathematical Notation Reference
+
+| Symbol | Meaning |
+|--------|---------|
+| ⟨u, v⟩_L | Lorentz inner product |
+| d_L(u, v) | Lorentzian geodesic distance |
+| d_tree(a, n) | Tree distance (shortest path in NAICS taxonomy) |
+| τ | Temperature parameter |
+| c | Curvature parameter |
+| x₀ | Time coordinate (hyperbolic radius) |
+| f_i | Fraction of tokens routed to expert i |
+| P_i | Average gating probability for expert i |
+| α | Load balancing coefficient |
+
+---
+
+## Appendix B: Literature References
+
+**Hyperbolic Deep Learning & Graph Neural Networks ## Hyperbolic Geometry**
+
+- Chami et al. (2019). [Hyperbolic Graph Convolutional Neural Networks.](https://proceedings.neurips.cc/paper_files/paper/2019/file/0415740eaa4d9decbc8da001d3fd805f-Paper.pdf)
+- Liu et al. (2019). [Hyperbolic Graph Neural Networks.](https://proceedings.neurips.cc/paper_files/paper/2019/file/103303dd56a731e377d01f6a37badae3-Paper.pdf)
+- Nickel & Kiela (2017). [Poincaré Embeddings for Learning Hierarchical Representations.](https://papers.nips.cc/paper_files/paper/2017/file/59dfa2df42d9e3d41f5b02bfc32229dd-Paper.pdf)
+- Nickel & Kiela (2018). [Learning Continuous Hierarchies in the Lorentz Model of Hyperbolic Geometry.](https://proceedings.mlr.press/v80/nickel18a/nickel18a.pdf)
+- Ganea et al. (2018). [Hyperbolic Neural Networks.](https://proceedings.neurips.cc/paper_files/paper/2018/file/dbab2adc8f9d078009ee3fa810bea142-Paper.pdf)
+- Dai et al. (2021). [A Hyperbolic-to-Hyperbolic Graph Convolutional Network.](https://arxiv.org/pdf/2104.06942)
+
+**Contrastive Learning**
+
+- Yeh et al. (2022). [Decoupled Contrastive Learning.](https://arxiv.org/pdf/2110.06848)
+- Chen et al. (2020). [A Simple Framework for Contrastive Learning of Visual Representations.](https://proceedings.mlr.press/v119/chen20j/chen20j.pdf)
+- Khosla et al. (2020). [Supervised Contrastive Learning.](https://proceedings.neurips.cc/paper_files/paper/2020/file/d89a66c7c80a29b1bdbab0f2a1a94af8-Paper.pdf)
+- Ge et al. (2023). [Hyperbolic Contrastive Learning for Visual Representations beyond Objects.](https://arxiv.org/pdf/2212.00653)
+- Robinson et al. (2021). [Contrastive Learning with Hard Negative Samples.](https://arxiv.org/abs/2010.04592)
+- Zhang et al. (2022). [Use All The Labels: A Hierarchical Multi-Label Contrastive Learning Framework.](https://openaccess.thecvf.com/content/CVPR2022/papers/Zhang_Use_All_the_Labels_A_Hierarchical_Multi-Label_Contrastive_Learning_Framework_CVPR_2022_paper.pdf)
+- Ahrabian et al. (2020). [Structure Aware Negative Sampling in Knowledge Graphs.](https://www.researchgate.net/publication/344373367_Structure_Aware_Negative_Sampling_in_Knowledge_Graphs)
+- Alon et al. (2024). [Optimal Sample Complexity of Contrastive Learning.](https://openreview.net/forum?id=NU9AYHJvYe)
+
+**Mixture-of-Experts**
+
+- Shazeer et al. (2017). [Outrageously Large Neural Networks: The Sparsely-Gated Mixture-of-Experts Layer.](https://openreview.net/pdf?id=B1ckMDqlg)
+- Fedus et al. (2022). [Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity.](https://jmlr.org/papers/volume23/21-0998/21-0998.pdf)
+- Jacobs et al. (1991). [Adaptive Mixtures of Local Experts.](https://www.cs.toronto.edu/~fritz/absps/jjnh91.pdf)
+
+**NAICS & Industry Classification**
+
+- Whitehead & Dumbacher (2024). [Ensemble Modeling Techniques for NAICS Classification in the Economic Census.](https://www.census.gov/library/working-papers/2024/econ/ensemble-modeling-techniques-for-naics-classification-in-the-economic-census.html)
+- Vidali et al. (2024). [Unlocking NACE Classification Embeddings with OpenAI for Enhanced Analysis.](https://arxiv.org/abs/2409.11524)
+
+**Text Encoding & Parameter Efficiency**
+
+- Vaswani et al. (2017). [Attention Is All You Need.](https://proceedings.neurips.cc/paper_files/paper/2017/file/3f5ee243547dee91fbd053c1c4a845aa-Paper.pdf)
+- Hu et al. (2022). [LoRA: Low-Rank Adaptation of Large Language Models.](https://arxiv.org/pdf/2106.09685)
+- Reimers & Gurevych (2019). [Sentence-BERT: Sentence Embeddings using Siamese BERT-Networks.](https://aclanthology.org/D19-1410.pdf)
+
+---

@@ -7,54 +7,17 @@ on:
     branches: [main, master]
 
 jobs:
-  lint:
-    # Lint and check formatting once, on Python 3.12: the version .python-version pins locally
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - name: Install uv
-        run: pip install uv
-
-      - name: Install dev tools from uv.lock
-        # Only the dev group (it pins ruff and yapf), not the project or its torch wheels
-        run: uv sync --locked --only-group dev
-
-      - name: Lint with ruff
-        # --no-sync stops uv run from installing the full project first
-        run: uv run --no-sync ruff check src/ tests/
-
-      - name: Check formatting with yapf
-        # --all needs no merge base, so the shallow checkout is enough. UV_NO_SYNC keeps the
-        # script's plain `uv run` calls from installing the full project. This step is skipped
-        # when ruff fails: --check reruns ruff, so it would only repeat ruff's errors
-        run: ./scripts/format_code.sh --check --all
-        env:
-          UV_NO_SYNC: '1'
-
   test:
     strategy:
       matrix:
         python-version: ['3.10', '3.12']
     runs-on: ubuntu-latest
-    env:
-      # .python-version pins local dev to 3.12. UV_PYTHON overrides it so each
-      # leg tests its matrix version; without it, `uv run` rebuilds on 3.12.
-      UV_PYTHON: ${{ matrix.python-version }}
-      REMOTE_REQUIRE_GNU_RSYNC: '1'
-      REMOTE_RSYNC: /usr/bin/rsync
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -62,13 +25,7 @@ jobs:
         run: pip install uv
 
       - name: Install dependencies
-        run: uv sync --locked
-
-      - name: Install GNU rsync for transport qualification
-        run: sudo apt-get update && sudo apt-get install -y rsync
-
-      - name: Qualify real remote transport without skips
-        run: uv run --locked pytest tests/integration/test_remote_workflow.py tests/unit/test_remote_task18_contract.py -q
+        run: uv sync
 
       - name: Run tests with coverage (generate coverage.xml)
         # We explicitly ask for xml:coverage.xml to guarantee the filename and location
@@ -88,7 +45,7 @@ jobs:
           fi
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@v4
         with:
           # Use 'files' which is supported by v4 and points to the explicit xml produced above
           files: ./coverage.xml
@@ -99,16 +56,3 @@ jobs:
         env:
           # If your repository is private or your Codecov setup needs a token, set CODECOV_TOKEN in repo secrets
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN || '' }}
-  docs:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-      - name: Install uv
-        run: pip install uv
-      - name: Install locked dependencies
-        run: uv sync --locked
-      - name: Build strict documentation
-        run: uv run --locked mkdocs build --strict

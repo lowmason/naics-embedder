@@ -2,20 +2,14 @@ import json
 from types import SimpleNamespace
 from typing import Callable, Tuple
 
-import numpy as np
-import polars as pl
 import pytest
 import torch
 from torch import nn
 
 from naics_embedder.graph_model.hgcn import (
-    HGCN,
     CurriculumState,
     HGCNLightningModule,
     HyperbolicConvolution,
-    load_embeddings,
-    main,
-    save_outputs,
 )
 from naics_embedder.text_model.hyperbolic import LorentzOps, check_lorentz_manifold_validity
 from naics_embedder.utils.config import GraphConfig
@@ -184,33 +178,6 @@ def test_curriculum_phase_transitions(graph_inputs):
     assert discrimination.use_hard_negatives is True
 
 @pytest.mark.unit
-def test_main_reads_the_graph_config_by_default(monkeypatch):
-    requested = []
-
-    def stop_after_config(path):
-        requested.append(path)
-        raise RuntimeError('config requested')
-
-    monkeypatch.setattr(GraphConfig, 'from_yaml', stop_after_config)
-
-    with pytest.raises(RuntimeError, match='config requested'):
-        main()
-
-    assert requested == ['conf/graph.yaml']
-
-@pytest.mark.unit
-def test_curriculum_reads_the_configured_thresholds_file_over_the_cache_dir(graph_inputs, tmp_path):
-    thresholds = tmp_path / 'bundle_thresholds.json'
-    thresholds.write_text(json.dumps({'phase1_max_relation': 2, 'phase1_max_distance': 0.75}))
-    module, _ = graph_inputs(difficulty_thresholds_path=str(thresholds))
-    module.trainer = SimpleNamespace(current_epoch=0)
-
-    warmup = module._get_curriculum_state(batch_idx=0)
-
-    assert warmup.max_relation == 2
-    assert warmup.max_distance == pytest.approx(0.75)
-
-@pytest.mark.unit
 def test_adaptive_margin_respects_bounds(graph_inputs):
     module, embeddings = graph_inputs(use_adaptive_margin=True)
     anchors = torch.tensor([0, 1, 2], dtype=torch.long)
@@ -298,69 +265,3 @@ def test_convolution_handles_self_loops_only(test_device):
 
     out = conv(x_hyp, edge_index, edge_types, edge_weights)
     assert torch.isfinite(out).all()
-
-@pytest.mark.unit
-def test_get_final_embeddings_is_deterministic_in_training_mode(graph_inputs):
-    module, _ = graph_inputs(dropout=0.1)
-    module.eval()
-    with torch.no_grad():
-        expected = module().cpu()
-    module.train()
-
-    first = module.get_final_embeddings()
-    second = module.get_final_embeddings()
-
-    assert torch.equal(first, second)
-    assert torch.equal(first, expected)
-    assert all(submodule.training for submodule in module.modules())
-
-@pytest.mark.unit
-@pytest.mark.parametrize('start_mode', ['eval', 'mixed'])
-def test_get_final_embeddings_restores_submodule_modes(graph_inputs, start_mode):
-    module, _ = graph_inputs(dropout=0.1)
-    module.train(start_mode == 'mixed')
-    if start_mode == 'mixed':
-        module.model.layers[0].eval()
-    modes = {name: submodule.training for name, submodule in module.named_modules()}
-
-    module.get_final_embeddings()
-
-    assert {name: submodule.training for name, submodule in module.named_modules()} == modes
-
-@pytest.mark.unit
-def test_load_embeddings_selects_prefix_in_numeric_order(tmp_path):
-    path = tmp_path / 'hgcn.parquet'
-    shuffled = {f'hgcn_e{i}': [float(i)] for i in [10, 2, 11, 0, 9, 1, 3, 8, 4, 7, 5, 6]}
-    pl.DataFrame({'level': [2], 'hyp_e0': [-1.0], **shuffled}).write_parquet(path)
-
-    embeddings, levels, _ = load_embeddings(
-        str(path), torch.device('cpu'), embedding_prefix='hgcn_e'
-    )
-
-    assert embeddings.tolist() == [[float(i) for i in range(12)]]
-    assert levels.tolist() == [2]
-
-@pytest.mark.unit
-def test_save_outputs_writes_square_column_major_embeddings_row_for_row(tmp_path):
-    rows = [(1.0, 0.0, 0.0), (1.25, 0.75, 0.0), (1.25, 0.0, 0.75)]
-    # Column-major, as DataFrame.to_torch() returns; N == D hides which axis holds the rows
-    embeddings = torch.from_numpy(np.asfortranarray(rows, dtype=np.float32))
-    frame = pl.DataFrame({'index': [0, 1, 2], 'level': [2, 3, 3], 'code': ['11', '111', '112']})
-    output = tmp_path / 'hgcn.parquet'
-    model = HGCN(
-        tangent_dim=2,
-        n_layers=1,
-        dropout=0.0,
-        learnable_curvature=False,
-        learnable_loss_weights=False,
-        edge_type_count=1,
-        edge_attention_hidden_dim=4,
-        sibling_type_id=None,
-        sibling_attention_boost=0.0,
-    )
-
-    save_outputs(
-        str(tmp_path), embeddings, frame, GraphConfig(output_parquet=str(output)), model, []
-    )
-
-    assert pl.read_parquet(output).select('hgcn_e0', 'hgcn_e1', 'hgcn_e2').rows() == rows

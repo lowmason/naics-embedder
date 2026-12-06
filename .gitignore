@@ -58,8 +58,7 @@ coverage.xml
 venv/
 ENV/
 env/
-# No trailing slash: this covers a .env/ environment and a dotenv secrets file alike
-.env
+.env/
 
 # Mypy cache
 .mypy_cache/
@@ -77,26 +76,14 @@ archive/
 /data/
 site/
 /reports/
-# Quarto render libraries, at any depth
-README_files/
-report_files/
+/README_files/
 *.parquet
 *.cache
     
-# Checkpoints, logs and run outputs
+# Checkpoints and logs
 checkpoints/
 logs/
 lightning_logs/
-# TensorBoard versions under dirs.output_dir; graph-stage and feeder outputs
-/outputs/
-/output/
-
-# Subagent-driven-development reports
-/.sdd/
-
-# This machine's supervision manifests (conf/local.example.yaml shows the form). The rule lives
-# here because .gitignore files are themselves ignored below, so a conf/.gitignore would be lost.
-/conf/local.yaml
 
 # Notebooks
 .ipynb_checkpoints
@@ -111,9 +98,5 @@ Thumbs.db
 .pre-commit-config.yaml
 .pre-commit-setup.md
 scratch.ipynb
+uv.lock
 .vscode/
-
-# Remote session state and pulled results. /outputs/ above subsumes outputs/remote/; the remote
-# workflow spec names this rule, so it stays.
-.remote/
-outputs/remote/
